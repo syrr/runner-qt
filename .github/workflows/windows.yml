@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -24,12 +26,6 @@ jobs:
           tag: qt6-win2022-20261024-0201
           dest: ${{ github.workspace }}/vcpkg_installed
 
-      - name: Build Rust core
-        shell: pwsh
-        run: |
-          cargo test --release
-          cargo build --release
-
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -48,6 +44,22 @@ jobs:
       - name: Build libghostty-vt
         shell: pwsh
         run: .\scripts\build-ghostty-vt.ps1
+
+      - name: Build Rust core
+        shell: pwsh
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          .\target\release\runner-term.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "runner-term smoke failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-term-windows
+          path: target/release/runner-term.exe
+          if-no-files-found: error
 
       - name: Build Qt app
         shell: pwsh

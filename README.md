@@ -14,6 +14,39 @@ sessions are opened from the + picker. Mission member
 sessions and pending asks are visible (no feed/crew editing UI).
 Frameless window + dialogs via `app/FramelessWin.h`.
 
+## runner-term：Windows Terminal 本机和远端会话
+
+独立 Windows 客户端，使用本机官方 `runnerd` 的命名管道，不启动守护进程，不读写 RunnerQt 的 `state.json`。本机无需配对；连接远端前先用官方 Runner 配对。已核对 Runner 0.22.3，管道为私有协议。
+
+运行 CI 的 `runner-term-windows` 产物只需单个 exe。源码构建需在 x64 MSVC 开发环境先执行 `./scripts/build-ghostty-vt.ps1`，再执行 `cargo build --locked --release --bin runner-term`。本机的二进制快照由静态链接的 libghostty-vt 转为 VT，实时数据沿用同一次订阅，不轮询屏幕。无需 Qt。
+
+```powershell
+runner-term                               # 先选节点（本机置顶），再选会话
+runner-term --list                        # 本机和已配对的远端节点
+runner-term --node local                  # 跳过节点选择，直接显示本机会话
+runner-term --node local --list           # 查看本机会话 ID
+runner-term --node "Office PC" --session <ID或唯一前缀>
+runner-term --node local --new pi --cwd D:\Code
+runner-term --node local --shell --cwd "D:\My Projects"
+runner-term --node "Linux" --new pi --cwd /home/me/code
+```
+
+会话菜单输入 `sh` 或 `pi` 即可新建，也可以直接输入 `pi D:\Code`、`sh D:\My Projects`、`pi /home/me/code`。第一个空格后的整段文字作为目标节点的工作目录传入，不在客户端执行命令。其他 Agent 用 `+ codex` 等。命令行 `--cwd` 只适用于新建，不会改变已有会话的目录。
+
+输入序号选择，输入文字过滤，空行重置，`q` 退出。节点可用名称或唯一指纹前缀。已停止的会话先询问是否恢复；已结束的 Shell 请重新创建。标签标题为 `[本机] 会话标题` 或 `[节点名] 会话标题`，请允许 Windows Terminal 接受应用标题。
+
+连接会**接管所选终端的输入和尺寸**，只连接可信节点。`Ctrl+C` 发送给会话，`Ctrl+]` 分离，不结束会话。连接中断后重新选择会话。
+
+Windows Terminal 设置 → 打开 JSON 文件，在 `profiles.list` 中追加以下配置（按安装位置修改路径），用 `wt -p Runner` 打开。CI 提供独立的 `runner-term-windows` 产物，不随 Qt 客户端自动更新。
+
+```json
+{
+    "name": "Runner",
+    "commandline": "\"%USERPROFILE%\\.local\\bin\\runner-term.exe\"",
+    "closeOnExit": "graceful"
+}
+```
+
 ## Status (prototype 0.23.10)
 
 Working (pending device verification on Windows):
@@ -545,8 +578,8 @@ Override with `RUNNER_QT_STATE`. Delete it to start over
 CI does this; locally:
 
 ```powershell
-cargo build --release
 .\scripts\build-ghostty-vt.ps1   # downloads Zig 0.17.0 + libghostty-vt 1.0.2, builds static lib
+cargo build --release
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=<vcpkg_installed>\x64-windows-static-md
 cmake --build build
 ```

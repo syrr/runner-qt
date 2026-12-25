@@ -38,8 +38,14 @@ Get-Verified "https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip"
 
 Push-Location $work
 try {
-    if (-not (Test-Path "libghostty-vt-1.0.2")) { tar -xzf $srcTar }
-    if (-not (Test-Path "libghostty-vt-1.0.2-deps")) { tar -xzf $depsTar }
+    # GNU tar treats a Windows drive letter as a remote host.
+    foreach ($archive in @($srcTar, $depsTar)) {
+        $name = Split-Path $archive -Leaf
+        if (-not (Test-Path ($name -replace '\.tar\.gz$', ''))) {
+            tar -xzf $name
+            if ($LASTEXITCODE -ne 0) { throw "Cannot unpack $name" }
+        }
+    }
     if (-not (Test-Path "zig-x86_64-windows-0.17.0")) {
         Expand-Archive -Path $zigZip -DestinationPath $work
     }

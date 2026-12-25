@@ -12,6 +12,7 @@ mod api;
 mod channel;
 mod conn;
 mod local;
+pub use local::term;
 mod cpace;
 mod records;
 mod route;

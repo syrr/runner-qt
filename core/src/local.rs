@@ -31,6 +31,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod term;
 pub const LOCAL_HOST: &str = "local";
 
 // Wire frame kinds (runner-core protocol::wire).
