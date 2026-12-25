@@ -514,6 +514,18 @@ void MainWindow::openSettings(int page) {
         sendCommand({{"cmd", "setDirectEnabled"}, {"enabled", on}});
     });
     dLayout->addWidget(directCheck);
+    directCheck->setEnabled(!delegateEnabled_);
+    auto *delegateCheck = new QCheckBox(
+        "委托本机 Runner 连接远程节点（原型：与官方同一身份，"
+        "需重启生效；旧 RunnerQt 设备暂不注销）", directPage);
+    delegateCheck->setChecked(delegateEnabled_);
+    connect(delegateCheck, &QCheckBox::toggled, this,
+            [this](bool on) {
+        delegateEnabled_ = on;
+        sendCommand({{"cmd", "setDelegateEnabled"},
+                     {"enabled", on}});
+    });
+    dLayout->addWidget(delegateCheck);
     auto *directTable = new QTableWidget(0, 5, directPage);
     directTable->setHorizontalHeaderLabels(
         {"节点", "状态", "当前线路", "局域网地址", "Tailscale 地址"});
@@ -593,7 +605,7 @@ void MainWindow::openSettings(int page) {
         bool remote = r >= 0 && host != "local" && host != selfId_;
         pairBtn->setEnabled(remote && !pairedIds_.contains(host) &&
                             hostOnline_.value(host));
-        unpair->setEnabled(remote && pairedIds_.contains(host));
+        unpair->setEnabled(remote && !delegateEnabled_ && pairedIds_.contains(host));
     };
     connect(directTable, &QTableWidget::itemSelectionChanged,
             directPage, updatePairButtons);
@@ -848,7 +860,11 @@ void MainWindow::openSettings(int page) {
     accTitle->setFont(accFont);
     accLayout->addWidget(accTitle);
     accLayout->addWidget(new QLabel(
-        enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
+        delegateEnabled_
+            ? ("委托本机 Runner" +
+               (accountUser_.isEmpty() ? QString()
+                                       : "：" + accountUser_))
+            : enrolled_ ? ("已注册" + (accountUser_.isEmpty() ? QString() : "：" + accountUser_))
                   : "未注册", account));
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);

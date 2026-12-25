@@ -3,6 +3,11 @@
 //! Owns hub enrollment, presence, per-host companion channels
 //! (CPace pairing + Noise + records) and exposes a small C ABI:
 //! JSON events out via callback, JSON/plain commands in.
+//!
+//! Delegate mode (scheme A, state.delegate_enabled): no own
+//! enrollment/presence/companion channels; remote nodes are
+//! delegated to the local runnerd's remote_* client over the
+//! same named pipe (see local.rs, strict allowlist there).
 mod api;
 mod channel;
 mod conn;
@@ -105,6 +110,71 @@ pub fn device_name() -> String {
     name.chars().take(21).collect()
 }
 
+/// Delegate flag cached for the input fast path (no state lock
+/// per keystroke). Synced from persisted state at core init and
+/// on setDelegateEnabled.
+static DELEGATE_ON: AtomicBool = AtomicBool::new(false);
+pub fn delegate_enabled() -> bool {
+    DELEGATE_ON.load(Ordering::SeqCst)
+}
+
+/// Companion ClientMessage for the session-mutating commands,
+/// shared by the companion host path and delegate remote_request
+/// (identical wire shape either way). Returns (message, tag).
+/// Attach/viewport/detach are transport-level and excluded.
+pub(crate) fn companion_message(cmd: &Value) -> Option<(Value, &'static str)> {
+    let session = cmd["session"].as_str().unwrap_or("");
+    let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
+    let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
+    Some(match cmd["cmd"].as_str().unwrap_or("") {
+        "createChat" => {
+            // StartChat requires a runtime.
+            let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
+            for key in ["project","cwd","runtime","model","effort","speed"] {
+                if let Some(v) = cmd[key].as_str() {
+                    if !v.is_empty() { msg[key] = json!(v); }
+                }
+            }
+            if msg.get("runtime").is_none() {
+                msg["runtime"] = json!("pi");
+            }
+            (msg, "startChat")
+        }
+        "createShell" => {
+            let mut msg = json!({"type":"startShell","cols":cols,"rows":rows});
+            if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
+            if let Some(c) = cmd["cwd"].as_str() { msg["cwd"] = json!(c); }
+            (msg, "startShell")
+        }
+        "deleteChat" => {
+            // Direct tab chats archive by tab; a session-only
+            // target archives that direct session (host rejects
+            // mission members / shells it cannot archive).
+            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
+                Some(tab) => json!({"kind":"tab","id":tab}),
+                None => json!({"kind":"session","id":session}),
+            };
+            (json!({"type":"archive","target":target}), "archive")
+        }
+        "resumeSession" => (json!({"type":"resume","session":session,
+            "cols":cols,"rows":rows}), "resume"),
+        "forkSession" => {
+            let mut msg = json!({"type":"fork","session":session,
+                "title":Value::Null,"cols":cols,"rows":rows});
+            if let Some(title) = cmd["title"].as_str().filter(|t| !t.is_empty()) {
+                msg["title"] = json!(title);
+            }
+            (msg, "fork")
+        }
+        "restartSession" => (json!({"type":"restart",
+            "session":session,"cols":cols,"rows":rows}), "restart"),
+        "stopSession" => (json!({"type":"stop",
+            "session":session}), "stop"),
+        "markViewed" => (json!({"type":"markViewed","session":session}), ""),
+        _ => return None,
+    })
+}
+
 struct Core {
     state: state::State,
     callback: Option<(usize, usize)>, // fn ptr, ctx as usize (Send)
@@ -124,14 +194,18 @@ struct Core {
 static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
 
 fn core() -> &'static Mutex<Core> {
-    CORE.get_or_init(|| Mutex::new(Core {
-        state: state::State::load(),
+    CORE.get_or_init(|| {
+        let state = state::State::load();
+        DELEGATE_ON.store(state.delegate_enabled, Ordering::SeqCst);
+        Mutex::new(Core {
+        state,
         callback: None,
         pending_events: std::collections::VecDeque::new(),
         hosts: HashMap::new(),
         local_tx: None,
         presence_started: false,
-    }))
+        })
+    })
 }
 
 pub fn with_state<R>(f: impl FnOnce(&mut state::State) -> R) -> R {
@@ -162,6 +236,7 @@ pub fn emit(event: Value) {
 }
 
 fn ensure_presence() {
+    if delegate_enabled() { return; } // delegate: runnerd owns presence
     let (credential, start) = {
         let mut guard = core().lock().unwrap();
         let start = !guard.presence_started && guard.state.credential.is_some();
@@ -184,10 +259,11 @@ fn ensure_local() {
         guard.local_tx = Some(tx.clone());
         (tx, rx, guard.state.local_enabled)
     };
+    let delegate = delegate_enabled();
     // The sender clone lets the pipe reader thread post frames
     // into the same channel as UI commands (one blocking wait,
     // no 250 ms command-drain poll on the input path).
-    std::thread::spawn(move || local::local_thread(rx, tx, enabled));
+    std::thread::spawn(move || local::local_thread(rx, tx, enabled, delegate));
 }
 
 fn send_local(cmd: Value) {
@@ -197,6 +273,12 @@ fn send_local(cmd: Value) {
 }
 
 fn refresh_nodes() {
+    if delegate_enabled() {
+        // Local thread fetches remote_status + remote_computers
+        // and emits the nodes event (host list = computers).
+        send_local(json!({"cmd":"refreshNodes","host":""}));
+        return;
+    }
     let credential = with_state(|s| s.credential.clone());
     let Some(credential) = credential else {
         emit(json!({"event":"enrollment","state":"none"}));
@@ -216,6 +298,7 @@ fn refresh_nodes() {
                 ));
             emit(json!({"event":"nodes","hosts":hosts,"selfId":self_id,"paired":paired,
                         "directEnabled":direct_enabled,"localEnabled":local_enabled,
+                        "delegateEnabled":false,
                         "endpoints":endpoints,"username":username}));
         }
         Err(e) => emit(json!({"event":"error","host":"","tag":"nodes","code":"api","message":e})),
@@ -223,6 +306,12 @@ fn refresh_nodes() {
 }
 
 fn enroll() {
+    if delegate_enabled() {
+        emit(json!({"event":"error","host":"","tag":"enroll",
+                    "code":"delegate",
+                    "message":"委托模式下请在官方 Runner 中管理账户与注册"}));
+        return;
+    }
     let identity_public = with_state(|s| s.identity_public());
     std::thread::spawn(move || {
         let start = match api::start_enrollment(&identity_public) {
@@ -318,10 +407,12 @@ fn endpoints_json(state: &state::State) -> Value {
 }
 
 fn emit_endpoints() {
-    let (direct_enabled, local_enabled, endpoints) =
-        with_state(|s| (s.direct_enabled, s.local_enabled, endpoints_json(s)));
+    let (direct_enabled, local_enabled, delegate, endpoints) =
+        with_state(|s| (s.direct_enabled, s.local_enabled,
+                        s.delegate_enabled, endpoints_json(s)));
     emit(json!({"event":"endpoints","directEnabled":direct_enabled,
-                "localEnabled":local_enabled,"endpoints":endpoints}));
+                "localEnabled":local_enabled,"delegateEnabled":delegate,
+                "endpoints":endpoints}));
 }
 
 fn send_to_host(host_id: &str, msg: Value, tag: &str) {
@@ -337,11 +428,12 @@ fn send_to_host(host_id: &str, msg: Value, tag: &str) {
 /// adjacent queued frames coalesced there.
 fn send_input(host_id: &str, session: String, data: Vec<u8>) {
     if data.is_empty() { return; }
-    if host_id == local::LOCAL_HOST {
+    if host_id == local::LOCAL_HOST || delegate_enabled() {
         ensure_local();
         let tx = { core().lock().unwrap().local_tx.clone() };
         if let Some(tx) = tx {
-            let _ = tx.send(local::LocalCmd::Input(session, data));
+            let _ = tx.send(local::LocalCmd::Input(
+                host_id.to_string(), session, data));
         }
         return;
     }
@@ -385,6 +477,15 @@ pub extern "C" fn rq_init(
         emit(json!({"event":"error","host":"","tag":"state",
                     "message":message}));
     }
+    if delegate_enabled() {
+        // Delegate: no presence, no hub directory, no enrollment
+        // gate. The local thread emits nodes from
+        // remote_status/remote_computers once the pipe connects
+        // (and on refreshNodes / remote/status events). Our old
+        // enrolled device is left registered untouched.
+        emit_endpoints();
+        return;
+    }
     let enrolled = with_state(|s| s.credential.is_some());
     if enrolled {
         ensure_presence();
@@ -393,7 +494,8 @@ pub extern "C" fn rq_init(
         // clients, so re-list at low frequency (60s, desktop scope).
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            if with_state(|s| s.credential.is_some()) { refresh_nodes(); }
+            if !delegate_enabled()
+                && with_state(|s| s.credential.is_some()) { refresh_nodes(); }
         });
     } else {
         emit(json!({"event":"enrollment","state":"none"}));
@@ -412,7 +514,9 @@ pub extern "C" fn rq_init(
 /// unarchiveSession{host,session} (local only: companion has no
 /// unarchive action or archived listing) |
 /// markViewed{host,session} | setDirectEnabled{enabled} |
-/// setManualEndpoint{host,route,address}
+/// setManualEndpoint{host,route,address} |
+/// setDelegateEnabled{enabled} (scheme A; restart recommended,
+/// see "delegate" event)
 #[no_mangle]
 pub extern "C" fn rq_command(json_ptr: *const c_char) {
     if json_ptr.is_null() { return; }
@@ -431,6 +535,56 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             send_input(host, session.to_string(), data);
         }
         return;
+    }
+    if cmd["cmd"].as_str() == Some("setDelegateEnabled") {
+        let enabled = cmd["enabled"].as_bool().unwrap_or(false);
+        with_state(|s| { s.delegate_enabled = enabled; s.save(); });
+        DELEGATE_ON.store(enabled, Ordering::SeqCst);
+        ensure_local();
+        let tx = { core().lock().unwrap().local_tx.clone() };
+        if let Some(tx) = tx {
+            let _ = tx.send(local::LocalCmd::SetDelegate(enabled));
+        }
+        emit_endpoints();
+        // Presence/host threads already running cannot be
+        // stopped (and a delegate-start process has none to
+        // resume cleanly): Qt prompts for a restart.
+        emit(json!({"event":"delegate","enabled":enabled,
+                    "restartRecommended":true}));
+        if enabled {
+            refresh_nodes(); // delegate nodes via local thread
+        } else if with_state(|s| s.credential.is_some()) {
+            ensure_presence();
+            refresh_nodes();
+        } else {
+            emit(json!({"event":"enrollment","state":"none"}));
+        }
+        return;
+    }
+    if delegate_enabled() && host != local::LOCAL_HOST {
+        // Remote hosts are the local runnerd's computers.
+        match cmd["cmd"].as_str().unwrap_or("") {
+            "connect" | "pair" | "unpair" | "openSession" | "resize"
+            | "closeSession" | "createChat" | "createShell"
+            | "deleteChat" | "resumeSession" | "forkSession"
+            | "restartSession" | "stopSession" | "markViewed"
+            | "unarchiveSession" => {
+                if host.is_empty() {
+                    // hostless commands fall through below
+                } else {
+                    send_local(cmd.clone());
+                    return;
+                }
+            }
+            "setManualEndpoint" | "setDirectEnabled" => {
+                emit(json!({"event":"error","host":host,"tag":"direct",
+                            "code":"delegate",
+                            "message":"委托模式下请在官方 Runner 设置中管理连接方式"}));
+                emit_endpoints(); // UI reverts the cell/toggle
+                return;
+            }
+            _ => {}
+        }
     }
     if host == local::LOCAL_HOST
         && !matches!(cmd["cmd"].as_str().unwrap_or(""),
@@ -475,18 +629,12 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
         "resize" => send_to_host(host, json!({"type":"viewport","session":session,
             "cols":cols,"rows":rows}), ""),
         "closeSession" => send_to_host(host, json!({"type":"detach","session":session}), ""),
-        "createChat" => {
-            // StartChat requires a runtime.
-            let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
-            for key in ["project","cwd","runtime","model","effort","speed"] {
-                if let Some(v) = cmd[key].as_str() {
-                    if !v.is_empty() { msg[key] = json!(v); }
-                }
+        "createChat" | "createShell" | "deleteChat" | "resumeSession"
+        | "forkSession" | "restartSession" | "stopSession"
+        | "markViewed" => {
+            if let Some((msg, tag)) = companion_message(&cmd) {
+                send_to_host(host, msg, tag);
             }
-            if msg.get("runtime").is_none() {
-                msg["runtime"] = json!("pi");
-            }
-            send_to_host(host, msg, "startChat");
         }
         "unpair" => {
             // Disconnect the live channel now, not at next
@@ -546,37 +694,6 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                 }
             }
         }
-        "createShell" => {
-            let mut msg = json!({"type":"startShell","cols":cols,"rows":rows});
-            if let Some(p) = cmd["project"].as_str() { msg["project"] = json!(p); }
-            if let Some(c) = cmd["cwd"].as_str() { msg["cwd"] = json!(c); }
-            send_to_host(host, msg, "startShell");
-        }
-        "deleteChat" => {
-            // Direct tab chats archive by tab; a session-only
-            // target archives that direct session (host rejects
-            // mission members / shells it cannot archive).
-            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
-                Some(tab) => json!({"kind":"tab","id":tab}),
-                None => json!({"kind":"session","id":session}),
-            };
-            send_to_host(host, json!({"type":"archive","target":target}),
-                         "archive")
-        }
-        "resumeSession" => send_to_host(host, json!({"type":"resume","session":session,
-            "cols":cols,"rows":rows}), "resume"),
-        "forkSession" => {
-            let mut msg = json!({"type":"fork","session":session,
-                "title":Value::Null,"cols":cols,"rows":rows});
-            if let Some(title) = cmd["title"].as_str().filter(|t| !t.is_empty()) {
-                msg["title"] = json!(title);
-            }
-            send_to_host(host, msg, "fork");
-        }
-        "restartSession" => send_to_host(host, json!({"type":"restart",
-            "session":session,"cols":cols,"rows":rows}), "restart"),
-        "stopSession" => send_to_host(host, json!({"type":"stop",
-            "session":session}), "stop"),
         "unarchiveSession" => {
             // Companion protocol has no unarchive action (and no
             // archived listing to restore from); only the local
@@ -585,7 +702,6 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                         "code":"unsupported",
                         "message":"远程节点协议不支持恢复归档会话"}));
         }
-        "markViewed" => send_to_host(host, json!({"type":"markViewed","session":session}), ""),
         other => {
             // Unknown commands used to vanish silently; surface
             // them so UI/core drift is visible immediately.
@@ -614,6 +730,27 @@ pub extern "C" fn rq_input(host_ptr: *const c_char,
     let data = unsafe { std::slice::from_raw_parts(data_ptr, len) }
         .to_vec();
     send_input(&host, session, data);
+}
+
+#[cfg(test)]
+mod companion_message_tests {
+    use super::*;
+
+    #[test]
+    fn delegate_remote_request_shapes() {
+        let (msg, tag) = companion_message(&json!({
+            "cmd":"createChat","host":"fp","project":"p1",
+            "cols":100,"rows":30})).unwrap();
+        assert_eq!(tag, "startChat");
+        assert_eq!(msg, json!({"type":"startChat","cols":100,"rows":30,
+                               "project":"p1","runtime":"pi"}));
+        let (msg, tag) = companion_message(&json!({
+            "cmd":"deleteChat","tab":"t1"})).unwrap();
+        assert_eq!((tag, msg["target"]["kind"].as_str().unwrap()),
+                   ("archive", "tab"));
+        assert!(companion_message(&json!({"cmd":"openSession"})).is_none());
+        assert!(companion_message(&json!({"cmd":"unpair"})).is_none());
+    }
 }
 
 #[cfg(test)]

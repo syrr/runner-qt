@@ -32,6 +32,13 @@ pub struct State {
     /// (Settings -> 连接, default on, connect-only).
     #[serde(default = "default_true")]
     pub local_enabled: bool,
+    /// Delegate mode (scheme A): remote nodes come from the
+    /// local runnerd's own remote_* client instead of our own
+    /// hub enrollment/presence/companion channels. Default off;
+    /// toggling takes full effect after restart (presence/host
+    /// threads already running cannot be stopped).
+    #[serde(default)]
+    pub delegate_enabled: bool,
     /// Learned/manual direct endpoints + last-good route per node,
     /// keyed by relay host id (same key as `pairings`).
     #[serde(default)]
@@ -57,6 +64,7 @@ impl Default for State {
             pairings: HashMap::new(),
             direct_enabled: true,
             local_enabled: true,
+            delegate_enabled: false,
             routes: HashMap::new(),
             save_blocked: false,
             load_error: None,
@@ -259,6 +267,18 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegate_defaults_off_and_roundtrips() {
+        let old: State = serde_json::from_str(
+            r#"{"identity_private_key":"abc"}"#).unwrap();
+        assert!(!old.delegate_enabled);
+        let mut on = State::default();
+        on.delegate_enabled = true;
+        let back: State = serde_json::from_slice(
+            &serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.delegate_enabled);
     }
 
     #[test]

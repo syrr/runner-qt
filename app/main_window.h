@@ -879,6 +879,7 @@ private:
     QJsonObject endpoints_;
     bool directEnabled_ = true;
     bool localEnabled_ = true; // local runnerd node (core state)
+    bool delegateEnabled_ = false; // scheme A: delegate to local runnerd
     QTableWidget *directTable_ = nullptr; // Settings 账户 page, while open
     QStringList directTableHosts_;
     // Rebuilds account node rows from orderedHosts() (same node

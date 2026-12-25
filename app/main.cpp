@@ -299,6 +299,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         enrolledKnown_ = true; enrolled_ = true;
         directEnabled_ = ev["directEnabled"].toBool(true);
         localEnabled_ = ev["localEnabled"].toBool(true);
+        delegateEnabled_ = ev["delegateEnabled"].toBool(false);
         endpoints_ = ev["endpoints"].toObject();
         if (!ev["username"].toString().isEmpty())
             accountUser_ = ev["username"].toString();
@@ -307,9 +308,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
     } else if (type == "endpoints") {
         directEnabled_ = ev["directEnabled"].toBool(true);
         localEnabled_ = ev["localEnabled"].toBool(true);
+        delegateEnabled_ = ev["delegateEnabled"].toBool(false);
         endpoints_ = ev["endpoints"].toObject();
         refreshDirectTable();
         refreshSessionUi();
+    } else if (type == "delegate") {
+        delegateEnabled_ = ev["enabled"].toBool(false);
+        showToast(delegateEnabled_
+            ? "已开启委托本机 Runner（原型），请重启 RunnerQt 生效"
+            : "已关闭委托模式，请重启 RunnerQt 生效");
     } else if (type == "presence") {
         if (ev["connected"].toBool())
             sendCommand({{"cmd", "refreshNodes"}});
