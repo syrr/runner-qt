@@ -1,4 +1,4 @@
-// Tab pin ordering / drag clamping / colour labels (v0.22.0).
+// Tab pin ordering / drag clamping (v0.22.0).
 #include <cstdio>
 #include <vector>
 
@@ -40,18 +40,6 @@ int main() {
     CHECK(clampDropIndex(0, 0, {false}) == 0);
     CHECK(clampDropIndex(0, 5, {true}) == 0);
     CHECK(clampDropIndex(-1, 2, strip) == -1);
-
-    // Colour labels: palette only, names resolve.
-    CHECK(labelColors().size() >= 6);
-    for (const auto &c : labelColors()) {
-        CHECK(normalizeColor(c.first) == c.first);
-        CHECK(colorName(c.first) == c.second);
-        CHECK(c.first.size() == 7 && c.first[0] == '#');
-    }
-    CHECK(normalizeColor("").empty());
-    CHECK(normalizeColor("#123456").empty());
-    CHECK(normalizeColor("red").empty());
-    CHECK(colorName("#123456").empty());
 
     if (failures == 0)
         std::printf("tab_prefs_logic_test: all checks passed\n");

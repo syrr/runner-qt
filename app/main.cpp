@@ -92,6 +92,25 @@ MainWindow::MainWindow() {
                         .toString()
                         .toUtf8())
                     .object();
+    // Colour labels removed (v0.23.38): strip legacy "color"
+    // keys so stale prefs do not linger or resurrect.
+    {
+        bool cleaned = false;
+        for (auto it = tabPrefs_.begin(); it != tabPrefs_.end();) {
+            QJsonObject pref = it.value().toObject();
+            if (pref.contains("color")) {
+                pref.remove("color");
+                cleaned = true;
+                if (pref.isEmpty()) {
+                    it = tabPrefs_.erase(it);
+                    continue;
+                }
+                it.value() = pref;
+            }
+            ++it;
+        }
+        if (cleaned) saveTabPrefs();
+    }
     buildTitleBar(centerStack_);
     // Restore open tabs/splits; panes attach (or get pruned)
     // when each host's overview arrives. Must run after
@@ -2656,7 +2675,6 @@ int MainWindow::newSessionRows() {
 SessionPane *MainWindow::makePane(const QString &host, const QString &session,
                       const QString &title) {
     auto *pane = new SessionPane(host, session, title, this);
-    pane->labelColor = sessionLabelColor(host, session);
     pane->agentTitle = title;
     pane->title = displayTitle(host, session, title);
     pane->term->setPalette(effectivePalette(host));
@@ -3440,29 +3458,6 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                            setSessionPinned(chat.host,
                                             chat.session, !pinned);
                        });
-        QMenu *colorMenu = menu.addMenu("颜色标签");
-        QString current =
-            sessionLabelColor(chat.host, chat.session);
-        for (const auto &c : tab_prefs_logic::labelColors()) {
-            QString hex = QString::fromUtf8(c.first.c_str());
-            QPixmap swatch(12, 12);
-            swatch.fill(QColor(hex));
-            QAction *act = addDeferredAction(*colorMenu,
-                QIcon(swatch), QString::fromUtf8(c.second.c_str()),
-                [this, chat, hex] {
-                    setSessionLabelColor(chat.host, chat.session,
-                                         hex);
-                });
-            act->setCheckable(true);
-            act->setChecked(current == hex);
-        }
-        colorMenu->addSeparator();
-        QAction *clear = addDeferredAction(*colorMenu,
-            "清除颜色", [this, chat] {
-                setSessionLabelColor(chat.host, chat.session,
-                                     QString());
-            });
-        clear->setEnabled(!current.isEmpty());
         menu.addSeparator();
     }
     if (actions.rename) {

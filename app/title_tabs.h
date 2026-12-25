@@ -57,7 +57,6 @@ struct TitleTabInfo {
     bool active = false;
     bool bold = false; // unread / needsYou
     bool pinned = false;    // pinned tabs stay left (v0.22.0)
-    QColor labelColor;      // colour label, invalid = none
 };
 
 class TitleTabBar : public QWidget {
@@ -360,12 +359,6 @@ private:
                                   -kTitleBarHighlightInset),
                        uitheme::tabHoverBg());
         }
-        // Colour label: flat square strip on the tab's left
-        // edge (no rounded backing), full highlight height.
-        if (info.labelColor.isValid())
-            p.fillRect(QRect(r.left(), r.top() + kTitleBarHighlightInset,
-                             3, r.height() - 2 * kTitleBarHighlightInset),
-                       info.labelColor);
         const qreal cy = r.top() + r.height() / 2.0;
         int iconX = r.left() + 9;
         if (info.pinned) {

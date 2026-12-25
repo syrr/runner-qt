@@ -271,11 +271,6 @@ void MainWindow::refreshPicker() {
             row->setData(open, kPickerOpenRole);
             row->setData(sessionPinned(chat.host, chat.session),
                          kPickerPinnedRole);
-            QString labelColor =
-                sessionLabelColor(chat.host, chat.session);
-            if (!labelColor.isEmpty())
-                row->setData(QColor(labelColor),
-                             kPickerLabelColorRole);
             if (chat.archived)
                 row->setData(QStringLiteral("已归档"),
                              kPickerHintRole);

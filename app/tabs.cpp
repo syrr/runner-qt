@@ -218,8 +218,6 @@ void MainWindow::refreshTitleTabs() {
         info.active = i == tabs_->currentIndex();
         info.bold = worst->unread || worst->status == "needsYou";
         info.pinned = tab->pinned;
-        if (!focused->labelColor.isEmpty())
-            info.labelColor = QColor(focused->labelColor);
         QStringList tips;
         for (auto *pane : tab->panes) {
             // Tooltip carries the full info the tab may
@@ -244,12 +242,6 @@ void MainWindow::refreshTitleTabs() {
                 }
             }
             if (tab->pinned) tip += "\n已固定";
-            if (!pane->labelColor.isEmpty())
-                tip += "\n颜色标签：" +
-                       QString::fromUtf8(tab_prefs_logic::colorName(
-                                             pane->labelColor
-                                                 .toStdString())
-                                             .c_str());
             QString route = routeTooltip(
                 hostRoutes_.value(pane->host),
                 hostRouteEndpoints_.value(pane->host));
@@ -351,17 +343,6 @@ bool MainWindow::sessionPinned(const QString &host,
     return tabPrefs_.value(prefKey(host, session))
         .toObject()["pinned"]
         .toBool();
-}
-
-QString MainWindow::sessionLabelColor(const QString &host,
-                          const QString &session) const {
-    return QString::fromUtf8(tab_prefs_logic::normalizeColor(
-                                 tabPrefs_
-                                     .value(prefKey(host, session))
-                                     .toObject()["color"]
-                                     .toString()
-                                     .toStdString())
-                                 .c_str());
 }
 
 QString MainWindow::manualTitle(const QString &host,
@@ -466,24 +447,6 @@ void MainWindow::setSessionPinned(const QString &host,
         });
     }
     enforcePinOrder();
-    refreshTitleTabs();
-    if (picker_) refreshPicker();
-    saveLayout();
-}
-
-void MainWindow::setSessionLabelColor(const QString &host,
-                          const QString &session,
-                          const QString &hex) {
-    QString color = QString::fromUtf8(
-        tab_prefs_logic::normalizeColor(hex.toStdString()).c_str());
-    updatePref(host, session, [color](QJsonObject &pref) {
-        if (color.isEmpty())
-            pref.remove("color");
-        else
-            pref["color"] = color;
-    });
-    if (SessionPane *pane = paneFor(host, session))
-        pane->labelColor = color;
     refreshTitleTabs();
     if (picker_) refreshPicker();
     saveLayout();
@@ -632,8 +595,7 @@ QString MainWindow::tabsLayoutJson() {
         for (auto *pane : tab->panes)
             panes.append(QJsonObject{{"host", pane->host},
                                      {"session", pane->session},
-                                     {"title", pane->title},
-                                     {"color", pane->labelColor}});
+                                     {"title", pane->title}});
         QJsonObject entry{{"vertical",
                            tab->orientation == Qt::Vertical},
                           {"focused", tab->focused},
@@ -704,7 +666,7 @@ void MainWindow::restoreTabs() {
             }
         }
         if (!tab) continue;
-        // Layout carries pin/colour as a fallback; prefs
+        // Layout carries pin as a fallback; prefs
         // (tabs/prefs) win when present.
         QJsonArray layoutTabs = root["tabs"].toArray();
         QJsonObject entry = i < layoutTabs.size()

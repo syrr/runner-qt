@@ -285,7 +285,6 @@ inline bool saveCustomTerminals(const QVector<CustomTerminal> &list) {
 // the whole window (opening it again focuses/moves it).
 struct SessionPane : QWidget {
     QString host, session, title, status = "idle";
-    QString labelColor; // colour label hex, empty = none (v0.22.0)
     QString agentTitle; // host/agent-reported title (v0.23.0);
                         // `title` is the display title (manual
                         // override wins, see session_title_logic)
@@ -484,7 +483,6 @@ inline constexpr int kPickerMissionRole = Qt::UserRole + 20;
 inline constexpr int kPickerAskRole = Qt::UserRole + 21; // asker handle
 inline constexpr int kPickerHintColorRole = Qt::UserRole + 22;
 inline constexpr int kPickerPinnedRole = Qt::UserRole + 23;
-inline constexpr int kPickerLabelColorRole = Qt::UserRole + 24;
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -624,13 +622,7 @@ public:
                                .toString()
                                .isEmpty();
             int indent = member ? 16 : 0;
-            // Colour label: flat strip on the row's left edge;
-            // pin: small amber square+stem before the hint.
-            QColor labelColor =
-                idx.data(kPickerLabelColorRole).value<QColor>();
-            if (labelColor.isValid())
-                p->fillRect(QRect(r.left(), r.top(), 3, r.height()),
-                            labelColor);
+            // Pin marker is drawn with the hint below.
             QIcon icon = idx.data(Qt::DecorationRole).value<QIcon>();
             if (!icon.isNull())
                 icon.paint(p, QRect(r.left() + 16 + indent,
@@ -842,7 +834,7 @@ private:
     QStackedWidget *centerStack_ = nullptr;
     QTabWidget *tabs_ = nullptr;
     QVector<TabPage *> tabPages_;
-    // Per-session tab prefs (pin + colour label), keyed
+    // Per-session tab prefs (pin + manual title), keyed
     // "host|session", persisted in QSettings "tabs/prefs" so
     // they survive tab close and restart (v0.22.0).
     QJsonObject tabPrefs_;
@@ -1516,13 +1508,11 @@ private:
 
     TabPage *addTab(SessionPane *pane);
 
-    // ---- tab pin + colour label (v0.22.0) ----
+    // ---- tab pin (v0.22.0) ----
     static QString prefKey(const QString &host,
                            const QString &session);
     bool sessionPinned(const QString &host,
                        const QString &session) const;
-    QString sessionLabelColor(const QString &host,
-                              const QString &session) const;
     QString manualTitle(const QString &host,
                         const QString &session) const;
     // Display title for a session: manual override > agent
@@ -1540,9 +1530,6 @@ private:
     void enforcePinOrder();
     void setSessionPinned(const QString &host,
                           const QString &session, bool pinned);
-    void setSessionLabelColor(const QString &host,
-                              const QString &session,
-                              const QString &hex);
 
     // Make `pane` the focused pane of its tab (activating the tab)
     // and sync current session + titlebar tab state.

@@ -135,7 +135,7 @@ add_executable(session-title-logic-test tests/session_title_logic_test.cpp)
 target_include_directories(session-title-logic-test PRIVATE app)
 add_test(NAME session-title-logic COMMAND session-title-logic-test)
 
-# Tab pin ordering / drag clamping / colour labels (v0.22.0).
+# Tab pin ordering / drag clamping (v0.22.0).
 add_executable(tab-prefs-logic-test tests/tab_prefs_logic_test.cpp)
 target_include_directories(tab-prefs-logic-test PRIVATE app)
 add_test(NAME tab-prefs-logic COMMAND tab-prefs-logic-test)

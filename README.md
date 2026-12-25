@@ -55,7 +55,7 @@ Working (pending device verification on Windows):
   node elides first and hides below 150px, title elides last;
   tooltip carries full title/type/node/status. Pin is an
   amber triangle in the top-left corner (overlay, no layout
-  space), colour label stays a left 3px strip,
+  space),
   unread = orange icon + bold, active = highlight + bold.
 - Switcher order (v0.23.4): Ctrl+Shift+K, the palette Chats
   submenu and the palette root session list put already-open
@@ -99,17 +99,16 @@ Working (pending device verification on Windows):
   clearing meaningless. Precedence (manual > agent >
   fallback) is pure logic in app/session_title_logic.h,
   unit-tested.
-- Tab pin + colour labels (v0.22.0): right-click a tab (or a
-  picker session) to pin/unpin it -- pinned tabs stay left
-  (amber pin marker), drag-reorder never crosses the
+- Tab pin (v0.22.0): right-click a tab (or a picker
+  session) to pin/unpin it -- pinned tabs stay left (amber
+  pin marker), drag-reorder never crosses the
   pinned/unpinned boundary, and a newly opened pinned
-  session joins the pinned prefix. Colour labels from the
-  same menu (8 colours + clear) show as a flat square strip
-  on the tab's left edge and in the picker row; the palette
-  marks pinned sessions 已固定. Pin/colour persist per
-  session (host+session, QSettings tabs/prefs) across tab
-  close and restart; ordering/clamping rules are pure logic
-  in app/tab_prefs_logic.h, unit-tested.
+  session joins the pinned prefix. The palette marks pinned
+  sessions 已固定. Pin persists per session (host+session,
+  QSettings tabs/prefs) across tab close and restart;
+  ordering/clamping rules are pure logic in
+  app/tab_prefs_logic.h, unit-tested. (Colour labels were
+  removed in v0.23.38; legacy prefs are stripped on load.)
 - Settings simplification (v0.21.0, terminal types moved
   v0.23.6): nav 7 -> 5 pages -- Appearance and terminal
   types (PowerShell/cmd/custom shells) live on the Terminal
@@ -596,7 +595,7 @@ tab/split layout persist across restarts.
 | ↑ / ↓ 或 Ctrl+N / Ctrl+P | 命令面板 / 节点切换 / 会话选择器中移动选择 |
 | Enter / Esc | 命令面板 / 节点切换 / 会话选择器中确认 / 关闭 |
 | 拖动标签 | 重新排序标签（固定标签保持在左侧，拖动不跨界）；标签横向滚动，+ 固定在设置左侧 |
-| 右键标签 | 固定/取消固定、颜色标签、分屏、关闭等 |
+| 右键标签 | 固定/取消固定、分屏、关闭等 |
 | 中键点击标签 | 关闭该标签（仅分离） |
 
 `Ctrl+W` / `Ctrl+F` pass through to the VT (VT-first).
