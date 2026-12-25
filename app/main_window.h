@@ -483,6 +483,8 @@ inline constexpr int kPickerMissionRole = Qt::UserRole + 20;
 inline constexpr int kPickerAskRole = Qt::UserRole + 21; // asker handle
 inline constexpr int kPickerHintColorRole = Qt::UserRole + 22;
 inline constexpr int kPickerPinnedRole = Qt::UserRole + 23;
+inline constexpr int kPickerCountRole = Qt::UserRole + 24; // node session count
+inline constexpr int kPickerFirstNodeRole = Qt::UserRole + 25; // no top divider
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -495,7 +497,7 @@ public:
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &idx) const override {
         QString kind = idx.data(kPickerKindRole).toString();
-        int h = kind == "node" ? 32
+        int h = kind == "node" ? 36
                 : kind == "ask" ? 44
                 : kind == "section" ? 26
                                     : 34;
@@ -507,14 +509,22 @@ public:
         initStyleOption(&opt, idx);
         const QRect r = opt.rect;
         QString kind = idx.data(kPickerKindRole).toString();
-        if (opt.state & QStyle::State_Selected)
-            p->fillRect(r, uitheme::hoverBg());
-        else if (opt.state & QStyle::State_MouseOver)
+        bool hovered = opt.state & (QStyle::State_Selected |
+                                    QStyle::State_MouseOver);
+        if (kind == "node" && !hovered)
+            p->fillRect(r, uitheme::sectionBg());
+        else if (hovered)
             p->fillRect(r, uitheme::hoverBg());
         p->save();
         QFont smallFont = opt.font;
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
         if (kind == "node") {
+            // Flat section分区: hairline above (except first
+            // node) and below the header band.
+            p->setPen(uitheme::sep());
+            if (!idx.data(kPickerFirstNodeRole).toBool())
+                p->drawLine(r.left(), r.top(), r.right(), r.top());
+            p->drawLine(r.left(), r.bottom(), r.right(), r.bottom());
             bool online = idx.data(kPickerOnlineRole).toBool();
             QFont f = opt.font;
             f.setBold(true);
@@ -540,6 +550,15 @@ public:
                             Qt::AlignVCenter | Qt::AlignLeft,
                             QStringLiteral("· ") + route);
             }
+            int count = idx.data(kPickerCountRole).toInt();
+            if (count > 0) {
+                p->setFont(smallFont);
+                p->setPen(uitheme::muted());
+                p->drawText(QRect(r.right() - 118, r.top(), 72,
+                                  r.height()),
+                            Qt::AlignVCenter | Qt::AlignRight,
+                            QStringLiteral("%1 个会话").arg(count));
+            }
             if (idx.data(kPickerPlusRole).toBool()) {
                 QRect plus = plusRect(r);
                 bool hover = (opt.state & QStyle::State_MouseOver) &&
@@ -552,6 +571,11 @@ public:
                 p->drawText(plus, Qt::AlignCenter, QStringLiteral("+"));
             }
         } else if (kind == "mission" || kind == "section") {
+            if (kind == "section") {
+                p->setPen(uitheme::sep());
+                p->drawLine(r.left() + 12, r.top(), r.right() - 12,
+                            r.top());
+            }
             bool mission = kind == "mission";
             int x = r.left() + 12;
             if (mission) {

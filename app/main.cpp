@@ -3405,6 +3405,18 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                 "远程节点不支持恢复归档");
             none->setEnabled(false);
         }
+        if (actions.deleteArchived)
+            addDeferredAction(menu, "永久删除…", [this, chat] {
+                closePicker(false);
+                if (framelessMessage(this, "永久删除",
+                        "永久删除已归档会话「" + chat.title +
+                            "」？此操作不可恢复。",
+                        {"永久删除", "取消"}) == 0 &&
+                    ensureConnected(chat.host))
+                    sendCommand({{"cmd", "deleteArchivedSession"},
+                                 {"host", chat.host},
+                                 {"session", chat.session}});
+            });
         return;
     }
     if (openActions) {

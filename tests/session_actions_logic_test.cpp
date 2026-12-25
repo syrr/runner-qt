@@ -64,10 +64,10 @@ int main() {
     f.archived = true;
     f.localHost = true;
     a = availableActions(f);
-    CHECK(a.restoreArchived && !a.fork && !a.resume && !a.rename);
+    CHECK(a.restoreArchived && a.deleteArchived && !a.fork && !a.resume && !a.rename);
     f.localHost = false;
     a = availableActions(f);
-    CHECK(!a.restoreArchived);
+    CHECK(!a.restoreArchived && !a.deleteArchived);
 
     // Palette validation: exact triples only.
     Rgb rgb;

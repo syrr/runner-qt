@@ -514,6 +514,9 @@ pub extern "C" fn rq_init(
 /// restartSession{host,session,cols,rows} | stopSession{host,session} |
 /// unarchiveSession{host,session} (local only: companion has no
 /// unarchive action or archived listing) |
+/// deleteArchivedSession{host,session} (local only: daemon
+/// session_delete, archived direct rows only; companion has no
+/// delete-session action) |
 /// markViewed{host,session} | setDirectEnabled{enabled} |
 /// setManualEndpoint{host,route,address} |
 /// setDelegateEnabled{enabled} (scheme A; restart recommended,
@@ -569,7 +572,7 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             | "closeSession" | "createChat" | "createShell"
             | "deleteChat" | "resumeSession" | "forkSession"
             | "restartSession" | "stopSession" | "markViewed"
-            | "unarchiveSession" => {
+            | "unarchiveSession" | "deleteArchivedSession" => {
                 if host.is_empty() {
                     // hostless commands fall through below
                 } else {
@@ -695,13 +698,16 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                 }
             }
         }
-        "unarchiveSession" => {
-            // Companion protocol has no unarchive action (and no
-            // archived listing to restore from); only the local
+        "unarchiveSession" | "deleteArchivedSession" => {
+            // Companion protocol has no unarchive/delete-session
+            // action (and no archived listing); only the local
             // daemon path above supports it. Surface, don't fake.
-            emit(json!({"event":"error","host":host,"tag":"unarchive",
+            let delete = cmd["cmd"].as_str() == Some("deleteArchivedSession");
+            emit(json!({"event":"error","host":host,
+                        "tag":if delete {"deleteArchived"} else {"unarchive"},
                         "code":"unsupported",
-                        "message":"远程节点协议不支持恢复归档会话"}));
+                        "message":if delete {"远程节点协议不支持删除已归档会话"}
+                                  else {"远程节点协议不支持恢复归档会话"}}));
         }
         other => {
             // Unknown commands used to vanish silently; surface

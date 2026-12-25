@@ -177,6 +177,7 @@ void MainWindow::refreshPicker() {
                " @" + chat.handle + " " + node;
     };
     int sessionCount = 0;
+    bool firstNode = true;
     for (const QJsonObject &host : orderedHosts()) {
         QString id = host["id"].toString();
         QString name = host["name"].toString();
@@ -244,6 +245,9 @@ void MainWindow::refreshPicker() {
         nodeRow->setData(online, kPickerPlusRole);
         nodeRow->setData(route, kPickerRouteRole);
         nodeRow->setData(online, kPickerOnlineRole);
+        nodeRow->setData(int(direct.size()), kPickerCountRole);
+        nodeRow->setData(firstNode, kPickerFirstNodeRole);
+        firstNode = false;
         QString tip = routeTooltip(hostRoutes_.value(id),
                                    hostRouteEndpoints_.value(id));
         if (!tip.isEmpty()) nodeRow->setToolTip(tip);

@@ -1664,6 +1664,12 @@ impl Session {
                 emit_error_host(host, "unarchive",
                     "远程节点协议不支持恢复归档会话");
             }
+            "deleteArchivedSession" => {
+                // remote_request companion actions have no
+                // delete-session; never fake it via archive.
+                emit_error_host(host, "deleteArchived",
+                    "远程节点协议不支持删除已归档会话");
+            }
             _ => {
                 // createChat/createShell/deleteChat/resume/
                 // fork/restart/stop/markViewed: companion
@@ -1785,6 +1791,14 @@ impl Session {
                 let _ = self.request("session_unarchive", json!({
                     "session_id": session, "restore_in_main": null,
                 }), "unarchive");
+            }
+            "deleteArchivedSession" => {
+                // Daemon session_delete refuses non-archived /
+                // slot-bound rows; UI confirms first. Result
+                // tag refreshes overview (archived list).
+                let _ = self.request("session_delete", json!({
+                    "session_id": session,
+                }), "deleteArchived");
             }
             "markViewed" => {
                 let _ = self.request("mark_direct_sessions_viewed",

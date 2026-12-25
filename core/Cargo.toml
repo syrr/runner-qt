@@ -1,6 +1,6 @@
 [package]
 name = "runner-qt-core"
-version = "0.23.40"
+version = "0.23.41"
 edition = "2021"
 
 [lib]
