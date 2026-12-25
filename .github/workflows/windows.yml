@@ -159,6 +159,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\runner-qt.exe dist\
+          Copy-Item target\release\runner-term.exe dist\
           # NOTE: do NOT UPX-pack. v0.16.4 packed with UPX -9 passed CI
           # offscreen smoke but failed on a real Windows machine with
           # 0xc0000142 (DLL initialization failed) -- UPX stub vs static

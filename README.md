@@ -37,7 +37,7 @@ runner-term --node "Linux" --new pi --cwd /home/me/code
 
 连接会**接管所选终端的输入和尺寸**，只连接可信节点。`Ctrl+C` 发送给会话，`Ctrl+]` 分离，不结束会话。连接中断后重新选择会话。
 
-Windows Terminal 设置 → 打开 JSON 文件，在 `profiles.list` 中追加以下配置（按安装位置修改路径），用 `wt -p Runner` 打开。CI 提供独立的 `runner-term-windows` 产物，不随 Qt 客户端自动更新。
+Windows Terminal 设置 → 打开 JSON 文件，在 `profiles.list` 中追加以下配置（按安装位置修改路径），用 `wt -p Runner` 打开。发布 zip 内含 `runner-term.exe`，CI 另提供独立的 `runner-term-windows` 产物；不随 Qt 客户端自动更新。
 
 ```json
 {
