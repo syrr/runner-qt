@@ -3453,7 +3453,7 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
             none->setEnabled(false);
         }
         if (actions.deleteArchived)
-            addDeferredAction(menu, "永久删除…", [this, chat] {
+            addDeferredAction(menu, "永久删除（仅本机）…", [this, chat] {
                 closePicker(false);
                 if (framelessMessage(this, "永久删除",
                         "永久删除已归档会话「" + chat.title +
@@ -3575,13 +3575,22 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
         // by tab (empty-tab-node delete only).
         const bool shell = chat.kind == "shell" ||
                            chat.runtime == "shell";
+        // Wording unified (boss 2026-12-26): agent = 归档
+        // (not 删除; permanent delete exists only for local
+        // archived sessions), shell = 关闭终端 (host cannot
+        // archive terminals; closing ends it, no restore).
         addDeferredAction(menu,
-            shell ? "删除（关闭终端）…" : "删除（归档）…",
+            shell ? "关闭终端（不归档）…" : "归档会话…",
             [this, chat, shell] {
-            if (framelessMessage(this, "删除",
-                    (shell ? "关闭终端「" : "归档「") +
-                        chat.title + "」？",
-                    {shell ? "关闭" : "归档", "取消"}) == 0 &&
+            if (framelessMessage(this,
+                    shell ? "关闭终端" : "归档会话",
+                    shell ? "关闭终端「" + chat.title +
+                                "」？终端不支持归档，关闭后"
+                                "会话结束且不可恢复。"
+                          : "归档会话「" + chat.title +
+                                "」？归档不是删除，会话将"
+                                "移入已归档。",
+                    {shell ? "关闭终端" : "归档", "取消"}) == 0 &&
                 ensureConnected(chat.host))
                 sendCommand({{"cmd", "deleteChat"},
                              {"host", chat.host},
