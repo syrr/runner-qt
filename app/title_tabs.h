@@ -217,7 +217,9 @@ protected:
     }
     void mouseMoveEvent(QMouseEvent *event) override {
         int idx = tabAt(event->pos());
-        bool ch = idx >= 0 && closeRect(idx).contains(event->pos());
+        bool ch = idx >= 0 &&
+                  title_tabs_logic::showClose(tabs_[idx].active) &&
+                  closeRect(idx).contains(event->pos());
         if (idx != hover_ || ch != closeHover_) {
             hover_ = idx;
             closeHover_ = ch;
@@ -250,7 +252,8 @@ protected:
             return;
         }
         if (event->button() != Qt::LeftButton) return;
-        if (closeRect(idx).contains(event->pos())) {
+        if (title_tabs_logic::showClose(tabs_[idx].active) &&
+            closeRect(idx).contains(event->pos())) {
             if (closeRequested) closeRequested(idx);
             return;
         }
@@ -445,25 +448,24 @@ private:
                        sfm.elidedText(info.node, Qt::ElideRight,
                                       nodeW - 6));
         }
-        // Close x: fixed slot always (no layout shift); faint on
-        // inactive tabs, brighter on hover, red fill on close
-        // hover. Drawn as two strokes centred in the hit rect.
-        QRect close = closeRect(index);
-        bool ch = index == hover_ && closeHover_;
-        if (ch) p.fillRect(close, QColor(0xe8, 0x11, 0x23));
-        QPointF cc = QRectF(close).center();
-        QColor xColor = ch          ? QColor(Qt::white)
-                        : info.active || index == hover_
-                            ? uitheme::muted()
-                            : uitheme::faint();
-        QPen pen(xColor, 1.3);
-        pen.setCapStyle(Qt::RoundCap);
-        p.setPen(pen);
-        const qreal half = 4;
-        p.drawLine(cc + QPointF(-half, -half),
-                   cc + QPointF(half, half));
-        p.drawLine(cc + QPointF(-half, half),
-                   cc + QPointF(half, -half));
+        // Close x: only on the current tab (boss, 2026-12-26).
+        // The fixed slot stays reserved on inactive tabs so
+        // switching cannot shift layout, but nothing is drawn
+        // or hit-tested there. Red fill on close hover.
+        if (title_tabs_logic::showClose(info.active)) {
+            QRect close = closeRect(index);
+            bool ch = index == hover_ && closeHover_;
+            if (ch) p.fillRect(close, QColor(0xe8, 0x11, 0x23));
+            QPointF cc = QRectF(close).center();
+            QPen pen(ch ? QColor(Qt::white) : uitheme::muted(), 1.3);
+            pen.setCapStyle(Qt::RoundCap);
+            p.setPen(pen);
+            const qreal half = 4;
+            p.drawLine(cc + QPointF(-half, -half),
+                       cc + QPointF(half, half));
+            p.drawLine(cc + QPointF(-half, half),
+                       cc + QPointF(half, -half));
+        }
     }
 
     QVector<TitleTabInfo> tabs_;

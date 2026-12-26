@@ -24,6 +24,9 @@ int main() {
     check(dropIndex(lefts, rights, 9999) == 2, "drop beyond end");
     check(dropIndex({}, {}, 10) == -1, "no tabs");
 
+    check(showClose(true), "close x on current tab");
+    check(!showClose(false), "close x hidden on inactive tab");
+
     check(showSeparator(false, false), "separator between idle tabs");
     check(!showSeparator(true, false), "no separator right of current");
     check(!showSeparator(false, true), "no separator left of current");

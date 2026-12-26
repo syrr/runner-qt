@@ -69,6 +69,12 @@ inline int nodeSlotWidth(int avail, int titleNatural,
     return nodeW;
 }
 
+// Close x: only the current tab shows (and hit-tests) it.
+// Inactive tabs keep the fixed slot so switching cannot shift
+// layout, but have no invisible close target (boss,
+// 2026-12-26); middle-click / context menu still close them.
+inline bool showClose(bool active) { return active; }
+
 // Separator between two adjacent tabs: shown only when both are
 // non-active. The current tab has no separator on either side;
 // the 1px slot stays reserved in the tab geometry either way, so
