@@ -554,16 +554,17 @@ public:
         QString kind = idx.data(kPickerKindRole).toString();
         bool hovered = opt.state & (QStyle::State_Selected |
                                     QStyle::State_MouseOver);
-        if ((kind == "node" || kind == "group") && !hovered)
-            p->fillRect(r, uitheme::sectionBg());
-        else if (hovered)
+        // Group headers: lines only, no filled band (boss
+        // 2026-12-26 band too prominent); hover fill remains
+        // as the interaction affordance.
+        if (hovered)
             p->fillRect(r, uitheme::hoverBg());
         p->save();
         QFont smallFont = opt.font;
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
         if (kind == "node" || kind == "group") {
             // Flat section分区: hairline above (except first
-            // node) and below the header band.
+            // node) and below the header, no band fill.
             p->setPen(uitheme::sep());
             if (!idx.data(kPickerFirstNodeRole).toBool())
                 p->drawLine(r.left(), r.top(), r.right(), r.top());
