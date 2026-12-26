@@ -148,14 +148,19 @@ pub(crate) fn companion_message(cmd: &Value) -> Option<(Value, &'static str)> {
             (msg, "startShell")
         }
         "deleteChat" => {
-            // Direct tab chats archive by tab; a session-only
-            // target archives that direct session (host rejects
-            // mission members / shells it cannot archive).
-            let target = match cmd["tab"].as_str().filter(|t| !t.is_empty()) {
-                Some(tab) => json!({"kind":"tab","id":tab}),
-                None => json!({"kind":"session","id":session}),
-            };
-            (json!({"type":"archive","target":target}), "archive")
+            // Archive by session, never by tab: the host's
+            // tab target only deletes an empty tab node and
+            // rejects a tab that still has sessions ("The
+            // host could not complete the request."). Shells
+            // close instead of archiving (host rejects
+            // archiving terminals), matching the official
+            // client. UI passes kind; absent kind = chat.
+            if cmd["kind"].as_str() == Some("shell") {
+                (json!({"type":"close","session":session}), "archive")
+            } else {
+                (json!({"type":"archive","target":
+                    {"kind":"session","id":session}}), "archive")
+            }
         }
         "resumeSession" => (json!({"type":"resume","session":session,
             "cols":cols,"rows":rows}), "resume"),
@@ -509,7 +514,7 @@ pub extern "C" fn rq_init(
 /// resize{host,session,cols,rows} | closeSession{host,session} |
 /// createChat{host,project?,runtime?,cwd?,model?,cols,rows} |
 /// createShell{host,project?,cwd?,cols,rows} |
-/// deleteChat{host,tab?,session?} | resumeSession{host,session,cols,rows} |
+/// deleteChat{host,session,kind?} (chat archives by session, shell closes) | resumeSession{host,session,cols,rows} |
 /// forkSession{host,session,title?,cols,rows} |
 /// restartSession{host,session,cols,rows} | stopSession{host,session} |
 /// unarchiveSession{host,session} (local only: companion has no
@@ -755,10 +760,21 @@ mod companion_message_tests {
         assert_eq!(tag, "startChat");
         assert_eq!(msg, json!({"type":"startChat","cols":100,"rows":30,
                                "project":"p1","runtime":"pi"}));
+        // Archive targets the session even when a tab id is
+        // present (tab target = empty-tab-node delete, host
+        // rejects tabs that still have sessions).
         let (msg, tag) = companion_message(&json!({
-            "cmd":"deleteChat","tab":"t1"})).unwrap();
-        assert_eq!((tag, msg["target"]["kind"].as_str().unwrap()),
-                   ("archive", "tab"));
+            "cmd":"deleteChat","tab":"t1","session":"s1",
+            "kind":"chat"})).unwrap();
+        assert_eq!(tag, "archive");
+        assert_eq!(msg, json!({"type":"archive","target":
+            {"kind":"session","id":"s1"}}));
+        // Shells close, they do not archive.
+        let (msg, tag) = companion_message(&json!({
+            "cmd":"deleteChat","tab":"t1","session":"s2",
+            "kind":"shell"})).unwrap();
+        assert_eq!(tag, "archive");
+        assert_eq!(msg, json!({"type":"close","session":"s2"}));
         assert!(companion_message(&json!({"cmd":"openSession"})).is_none());
         assert!(companion_message(&json!({"cmd":"unpair"})).is_none());
     }

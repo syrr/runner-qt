@@ -1795,10 +1795,13 @@ impl Session {
                 // Our synthesized tab id is the session id.
                 // Shells close (row deleted); chats archive —
                 // session_archive_direct rejects shells.
-                let tab = cmd["tab"].as_str().filter(|t| !t.is_empty())
-                    .unwrap_or(session);
-                if self.session_kinds.get(tab).map(|k| k.as_str())
-                    == Some("shell") {
+                let tab = if session.is_empty() {
+                    cmd["tab"].as_str().filter(|t| !t.is_empty())
+                        .unwrap_or(session)
+                } else { session };
+                if cmd["kind"].as_str() == Some("shell")
+                    || self.session_kinds.get(tab).map(|k| k.as_str())
+                        == Some("shell") {
                     let _ = self.request("session_close",
                         json!({"session_id": tab}), "archive");
                 } else {

@@ -3533,16 +3533,27 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                 setManualTitle(chat.host, chat.session, QString());
             });
     }
-    if (actions.archive)
-        addDeferredAction(menu, "删除（归档）…", [this, chat] {
+    if (actions.archive) {
+        // Shells close (row deleted), chats archive; the
+        // host rejects archiving a terminal and archiving
+        // by tab (empty-tab-node delete only).
+        const bool shell = chat.kind == "shell" ||
+                           chat.runtime == "shell";
+        addDeferredAction(menu,
+            shell ? "删除（关闭终端）…" : "删除（归档）…",
+            [this, chat, shell] {
             if (framelessMessage(this, "删除",
-                    "归档「" + chat.title + "」？",
-                    {"归档", "取消"}) == 0 && ensureConnected(chat.host))
+                    (shell ? "关闭终端「" : "归档「") +
+                        chat.title + "」？",
+                    {shell ? "关闭" : "归档", "取消"}) == 0 &&
+                ensureConnected(chat.host))
                 sendCommand({{"cmd", "deleteChat"},
                              {"host", chat.host},
                              {"tab", chat.tab},
+                             {"kind", shell ? "shell" : chat.kind},
                              {"session", chat.session}});
         });
+    }
 }
 
 void MainWindow::showSessionContextMenu(const ChatInfo &chat,
