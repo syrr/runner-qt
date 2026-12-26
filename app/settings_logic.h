@@ -57,7 +57,7 @@ fullShortcuts() {
         {"Ctrl+Shift+[ / Ctrl+Shift+]", "上一个 / 下一个分屏焦点"},
         {"Ctrl+,", "设置"},
         {"Ctrl+Shift+F", "终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭）"},
-        {"Ctrl+Shift+C / Ctrl+Shift+V", "终端复制（有选区）/ 粘贴"},
+        {"Ctrl+Shift+C / Ctrl+V", "终端复制（有选区）/ 粘贴（Ctrl+Shift+V 亦可）"},
         {"Ctrl+Shift+A", "终端全选"},
         {"Shift+PageUp / Shift+PageDown", "终端本地滚动回溯"},
         {"Ctrl+点击", "打开终端中的链接"},

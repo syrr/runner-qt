@@ -333,13 +333,11 @@ void MainWindow::openSettings(int page) {
             });
     tForm->addRow("行高", lineHeight);
     auto *followCheck = addTermCheck(
-        "配色跟随主机（仅浅色远程节点）", followHostPalette_,
+        "配色跟随主机", followHostPalette_,
         "terminal/followHostPalette",
         [this](bool on) { followHostPalette_ = on; });
-    followCheck->setEnabled(!uitheme::dark());
-    followCheck->setToolTip(uitheme::dark()
-        ? "深色主题固定 One Half Dark，此项不生效"
-        : "远程主机配色覆盖本地浅色");
+    followCheck->setToolTip(
+        "关闭时所有节点跟随 qt 主题；开启时远程节点用主机配色");
     groupHeading("光标");
     auto *cursorStyle = new QComboBox(termPage);
     cursorStyle->setFixedWidth(240);
@@ -400,6 +398,9 @@ void MainWindow::openSettings(int page) {
                 applyTerminalSettings();
             });
     tForm->addRow("回溯行数", scrollback);
+    addTermCheck("显示滚动条", termSettings_.showScrollbar,
+                 "terminal/showScrollbar",
+                 [this](bool on) { termSettings_.showScrollbar = on; });
     auto *bell = new QComboBox(termPage);
     bell->setFixedWidth(240);
     bell->addItems({"响铃", "视觉闪烁", "关闭"});

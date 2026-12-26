@@ -366,6 +366,7 @@ TerminalWidget::Settings TerminalWidget::loadSettings() {
     out.copyOnSelect = s.value("terminal/autoCopy", false).toBool();
     out.pasteConfirm = s.value("terminal/pasteConfirm", true).toBool();
     out.middleClickPaste = s.value("terminal/middleClickPaste", true).toBool();
+    out.showScrollbar = s.value("terminal/showScrollbar", false).toBool();
     out.wordDelimiters = s.value("terminal/wordDelimiters",
                                  worddelimiters::defaultDelimiters())
                              .toString();
@@ -649,6 +650,39 @@ qint64 TerminalWidget::scrollbackRows() const {
                              &sb) != GHOSTTY_SUCCESS)
         return 0;
     return qint64(sb.total);
+}
+
+QRect TerminalWidget::scrollbarThumbRect() const {
+    if (!settings_.showScrollbar || !term_ || height() <= 0)
+        return QRect();
+    GhosttyTerminalScrollbar sb{};
+    if (ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                             &sb) != GHOSTTY_SUCCESS ||
+        sb.total <= sb.len || sb.total == 0)
+        return QRect();
+    const int trackH = height();
+    int thumbH = qMax(24, int(trackH * double(sb.len) / double(sb.total)));
+    thumbH = qMin(thumbH, trackH);
+    int thumbY = int((trackH - thumbH) * double(sb.offset) /
+                     double(sb.total - sb.len));
+    return QRect(width() - 8, thumbY, 8, thumbH);
+}
+
+void TerminalWidget::scrollbarScrollTo(int y) {
+    GhosttyTerminalScrollbar sb{};
+    if (!term_ || ghostty_terminal_get(
+            term_, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &sb) !=
+            GHOSTTY_SUCCESS || sb.total <= sb.len)
+        return;
+    QRect thumb = scrollbarThumbRect();
+    int track = qMax(1, height() - thumb.height());
+    double frac = qBound(0.0, double(y - thumb.height() / 2) / track, 1.0);
+    GhosttyTerminalScrollViewport v{};
+    v.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW;
+    v.value.row = size_t(frac * double(sb.total - sb.len) + 0.5);
+    ghostty_terminal_scroll_viewport(term_, v);
+    invalidateFrameCache();
+    update();
 }
 
 bool TerminalWidget::restoreGhosttySnapshot(const QByteArray &data) {
@@ -1467,11 +1501,14 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
     Palette pal = palette_.valid ? palette_ : defaultPalette();
     QColor bg = toQColor(pal.background), fg = toQColor(pal.foreground);
     QColor selection = toQColor(pal.selection);
-    if (ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_COLORS,
-                                 &colors) == GHOSTTY_SUCCESS) {
-        bg = toQColor(colors.background);
-        fg = toQColor(colors.foreground);
-    }
+    // Effective palette owns default bg/fg: render-state colors
+    // carry the host snapshot's dynamic OSC 10/11 values, which
+    // made a remote shell keep the host background despite the
+    // qt theme (applyTheme only sets library defaults, dynamic
+    // colors win in the library). Cell-level colors and OSC 12
+    // cursor still come from the program.
+    ghostty_render_state_get(render_, GHOSTTY_RENDER_STATE_DATA_COLORS,
+                             &colors);
     // Colors hash: an OSC palette/bg change must repaint every
     // row even if the library only marked some rows dirty.
     quint64 colorsHash = 1469598103934665603ull;
@@ -2044,6 +2081,12 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         }
     }
 
+    if (QRect thumb = scrollbarThumbRect(); !thumb.isEmpty()) {
+        QColor c = fg; c.setAlpha(scrollbarDrag_ ? 180 : 110);
+        painter.fillRect(QRect(width() - 8, 0, 8, height()),
+                         QColor(bg.red(), bg.green(), bg.blue(), 0));
+        painter.fillRect(thumb, c);
+    }
     if (QDateTime::currentMSecsSinceEpoch() < bellFlashUntilMs_)
         painter.fillRect(rect(), QColor(0x57, 0x52, 0x79, 36));
     // IME preedit overlay at the frozen anchor (streaming
@@ -2195,11 +2238,21 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     }
     // Ctrl+Shift+C copies only with a selection; without one it
     // falls through to the VT encoder.
-    if (ctrl && shift && event->key() == Qt::Key_C && hasSelection()) {
+    // Ctrl+C copies with a selection (official Windows
+    // binding), SIGINT without one; Ctrl+Shift+C same.
+    if (ctrl && event->key() == Qt::Key_C && hasSelection() &&
+        !(event->modifiers() & (Qt::AltModifier | Qt::MetaModifier))) {
         copySelection();
         return;
     }
-    if (ctrl && shift && event->key() == Qt::Key_V) { pasteClipboard(); return; }
+    // Ctrl+V pastes (official Runner Windows binding; boss
+    // remote linux shell: plain Ctrl+V sent VT ^V quoted-insert
+    // and looked broken). Ctrl+Shift+V kept. Bracketed paste
+    // encoding in pasteClipboard follows mode 2004.
+    if (ctrl && event->key() == Qt::Key_V &&
+        !(event->modifiers() & (Qt::AltModifier | Qt::MetaModifier))) {
+        pasteClipboard(); return;
+    }
     // Ctrl+F belongs to the VT; find is Ctrl+Shift+F.
     if (ctrl && shift && event->key() == Qt::Key_F) { openFind(); return; }
     if (ctrl && shift && event->key() == Qt::Key_A) {
@@ -2647,6 +2700,14 @@ void TerminalWidget::sendPasteText(const QString &text,
 
 void TerminalWidget::mousePressEvent(QMouseEvent *event) {
     setFocus();
+    if (event->button() == Qt::LeftButton &&
+        settings_.showScrollbar &&
+        event->pos().x() >= width() - 8 &&
+        !scrollbarThumbRect().isEmpty()) {
+        scrollbarDrag_ = true;
+        scrollbarScrollTo(event->pos().y());
+        return;
+    }
     // Click outside the selection cancels it (boss rule), even
     // when the click itself is forwarded to a mouse-tracking
     // program; a click inside keeps it (drag/copy workflows).
@@ -2707,6 +2768,7 @@ void TerminalWidget::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
+    if (scrollbarDrag_) { scrollbarScrollTo(event->pos().y()); return; }
     ctrlHeld_ = event->modifiers() & Qt::ControlModifier;
     if (mouseForward_) {
         int button = 0;
@@ -2730,6 +2792,7 @@ void TerminalWidget::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void TerminalWidget::mouseReleaseEvent(QMouseEvent *event) {
+    if (scrollbarDrag_) { scrollbarDrag_ = false; update(); return; }
     if (mouseForward_) {
         QByteArray out;
         if (encodeMouse(GHOSTTY_MOUSE_ACTION_RELEASE,
@@ -2800,7 +2863,7 @@ void TerminalWidget::contextMenuEvent(QContextMenuEvent *event) {
     copy->setEnabled(hasSelection());
     connect(copy, &QAction::triggered, this,
             &TerminalWidget::copySelection);
-    QAction *paste = menu.addAction(QStringLiteral("粘贴\tCtrl+Shift+V"));
+    QAction *paste = menu.addAction(QStringLiteral("粘贴\tCtrl+V"));
     const QMimeData *clipMime = QGuiApplication::clipboard()->mimeData();
     paste->setEnabled(!QGuiApplication::clipboard()->text().isEmpty() ||
                       (clipMime && clipMime->hasUrls()));

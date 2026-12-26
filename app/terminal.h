@@ -103,6 +103,7 @@ public:
         bool copyOnSelect = false;
         bool pasteConfirm = true;
         bool middleClickPaste = true;
+        bool showScrollbar = false; // boss default: hidden
         // Double-click word delimiters (libghostty-vt boundary
         // codepoints); empty = library defaults.
         QString wordDelimiters = worddelimiters::defaultDelimiters();
@@ -334,6 +335,9 @@ private:
     bool selecting_ = false;     // local selection drag in progress
     bool escReleaseSwallow_ = false; // Esc press ate selection; eat its release too
     bool mouseForward_ = false;  // forwarding press/drag/release to the app
+    bool scrollbarDrag_ = false;
+    QRect scrollbarThumbRect() const;
+    void scrollbarScrollTo(int y);
     int wheelAccum_ = 0;
     QTimer *autoscrollTimer_ = nullptr;
     // Feed-driven redraw coalescing (perf): at most ~60 fps while

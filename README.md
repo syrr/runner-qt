@@ -453,7 +453,7 @@ Working (pending device verification on Windows):
   triple-click line / Ctrl+Shift+A, Shift forces local selection
   while mouse reporting is on, drag autoscroll), copy Ctrl+Shift+C
   (Ctrl+C stays SIGINT; optional auto-copy in Settings -> 终端）,
-  paste Ctrl+Shift+V / right-click menu / middle-click with
+  paste Ctrl+V (Ctrl+Shift+V also) / right-click menu / middle-click with
   bracketed paste and multi-line confirmation, Ctrl+Shift+F find bar
   (Ctrl+F passes through to the VT)
   (library search over scrollback, match count, highlights,
@@ -622,7 +622,7 @@ tab/split layout persist across restarts.
 | Ctrl+Shift+[ / Ctrl+Shift+] | 上一个 / 下一个分屏焦点 |
 | Ctrl+, | 设置 |
 | Ctrl+Shift+F | 终端查找（查找框内再按全选；Enter / Shift+Enter 上 / 下一个匹配；Esc 关闭） |
-| Ctrl+Shift+C / Ctrl+Shift+V | 终端复制（有选区）/ 粘贴 |
+| Ctrl+Shift+C / Ctrl+V | 终端复制（有选区）/ 粘贴（Ctrl+Shift+V 亦可）|
 | Ctrl+Shift+A | 终端全选 |
 | Shift+PageUp / Shift+PageDown | 终端本地滚动回溯 |
 | Ctrl+点击 | 打开终端中的链接 |

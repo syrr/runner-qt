@@ -980,7 +980,7 @@ private:
          notifyError_ = true, notifySound_ = true;
     TerminalWidget::Settings termSettings_ = TerminalWidget::loadSettings();
     bool followHostPalette_ =
-        QSettings().value("terminal/followHostPalette", true).toBool();
+        QSettings().value("terminal/followHostPalette", false).toBool();
     // Theme: 0 follow system, 1 light, 2 dark (One Half Dark).
     int themeMode_ = qBound(0, QSettings().value("appearance/theme", 0).toInt(), 2);
     notify_logic::Tracker notifyTracker_;

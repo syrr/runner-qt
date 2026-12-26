@@ -3,13 +3,15 @@
 
 session_actions_logic::Palette MainWindow::effectivePalette(
     const QString &host) {
-    // Dark theme pins One Half Dark (boss palette) over any
-    // host palette; light keeps follow-host behaviour.
-    if (uitheme::dark())
-        return session_actions_logic::oneHalfDarkPalette();
-    return followHostPalette_
-               ? hostPalettes_.value(host)
-               : session_actions_logic::Palette{};
+    // Default: qt theme wins on every node (boss remote linux
+    // shell bg did not follow qt settings: light theme used to
+    // follow the host palette by default, dark pinned). Host
+    // palette is opt-in via 配色跟随主机, both themes.
+    if (followHostPalette_ && hostPalettes_.contains(host))
+        return hostPalettes_.value(host);
+    return uitheme::dark()
+               ? session_actions_logic::oneHalfDarkPalette()
+               : session_actions_logic::lightPalette();
 }
 
 void MainWindow::syncDaemonPalette(bool dark) {
