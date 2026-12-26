@@ -3518,6 +3518,27 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
             stopSession(chat);
         });
     {
+        // Copy current directory: program-reported pwd
+        // (OSC 7/9/1337, follows cd) when the pane has one,
+        // else overview cwd (session start/project dir).
+        QString cwd = chat.cwd;
+        if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+            QString reported = pane->term->reportedDirectory();
+            if (!reported.isEmpty()) cwd = reported;
+        }
+        if (!cwd.isEmpty()) {
+            addDeferredAction(menu, "复制当前目录",
+                              [this, cwd] {
+                QGuiApplication::clipboard()->setText(cwd);
+                showToast("已复制目录：" + cwd);
+            });
+        } else {
+            QAction *none =
+                menu.addAction("复制当前目录（未知）");
+            none->setEnabled(false);
+        }
+    }
+    {
         bool pinned = sessionPinned(chat.host, chat.session);
         addDeferredAction(menu, pinned ? "取消固定标签" : "固定标签",
                        [this, chat, pinned] {

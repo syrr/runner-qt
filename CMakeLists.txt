@@ -449,6 +449,10 @@ add_executable(controller-logic-test tests/controller_logic_test.cpp)
 target_include_directories(controller-logic-test PRIVATE app)
 add_test(NAME controller-logic COMMAND controller-logic-test)
 
+add_executable(cwd-logic-test tests/cwd_logic_test.cpp)
+target_include_directories(cwd-logic-test PRIVATE app)
+add_test(NAME cwd-logic COMMAND cwd-logic-test)
+
 add_executable(selection-geometry-logic-test
                tests/selection_geometry_logic_test.cpp)
 target_include_directories(selection-geometry-logic-test PRIVATE app)

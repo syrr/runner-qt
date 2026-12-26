@@ -136,6 +136,11 @@ public:
     void setPathContext(bool localHost, const QString &cwd,
                         const QString &title, const QString &runtime,
                         bool isShell);
+    // Program-reported current directory (OSC 7/9/1337 via
+    // libghostty-vt DATA_PWD), decoded to a plain path; empty
+    // when the program never reported one. Caller falls back
+    // to the overview cwd (cwd_logic::choose).
+    QString reportedDirectory() const;
     // Host terminal palette (Overview.terminalPalette): the
     // colours the host answers its agents' queries with, so output
     // is drawn against the background it was styled for. An

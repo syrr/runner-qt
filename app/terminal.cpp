@@ -37,6 +37,7 @@
 #include <mutex>
 
 #include "box_drawing.h"
+#include "cwd_logic.h"
 #include "glyph_cache.h"
 #include "memory_guard_logic.h"
 #include "perf_log.h"
@@ -491,6 +492,18 @@ void TerminalWidget::setPathContext(bool localHost, const QString &cwd,
     localHost_ = localHost;
     cwd_ = cwd;
     shell_ = pathdetect::guessShell(title, runtime, isShell, cwd);
+}
+
+QString TerminalWidget::reportedDirectory() const {
+    if (!term_) return QString();
+    GhosttyString pwd{};
+    if (ghostty_terminal_get(term_, GHOSTTY_TERMINAL_DATA_PWD,
+                             &pwd) != GHOSTTY_SUCCESS ||
+        !pwd.ptr || pwd.len == 0)
+        return QString();
+    std::string raw(reinterpret_cast<const char *>(pwd.ptr),
+                    pwd.len);
+    return QString::fromStdString(cwd_logic::decodeReportedPwd(raw));
 }
 
 QString TerminalWidget::resolveLocalPath(const QString &path) const {
