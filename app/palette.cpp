@@ -589,9 +589,19 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
         item.run = [this, kind] { showOverlay(kind); };
         items.append(item);
     };
-    addMenu("切换会话…", "菜单 · 全部电脑的会话", "Ctrl+Shift+K",
-            "message-square.svg", "session",
-            "switch session chat 切换会话");
+    // 切换会话 opens the grouped picker panel directly
+    // (boss 2026-12-26), not a fuzzy overlay list.
+    {
+        PaletteItem item;
+        item.title = "切换会话…";
+        item.subtitle = "菜单 · 已打开 / 本机 / 各节点分组";
+        item.hint = "Ctrl+Shift+K";
+        item.icon = runnerIcon("message-square.svg");
+        item.search = item.title + " " + item.subtitle +
+                      " switch session chat 切换会话";
+        item.run = [this] { showPicker(); };
+        items.append(item);
+    }
     addMenu("Computers…", "菜单 · 电脑 / 节点", "Ctrl+Shift+H",
             "server.svg", "palette-computers",
             "computers hosts nodes 电脑 节点");
@@ -715,9 +725,12 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
                 }
             });
     }
-    add("打开会话…", "操作 · 节点与会话选择器", "",
+    add("打开会话…", "操作 · 分组会话面板", "Ctrl+Shift+K",
         runnerIcon("plus.svg"), "open session picker 打开会话",
         [this] { showPicker(); });
+    add("新建会话…", "操作 · 新建会话面板（按节点分组）", "Ctrl+N",
+        runnerIcon("plus.svg"), "new session create 新建会话",
+        [this] { showNewPicker(); });
     add("打开设置", "操作", "Ctrl+,", runnerIcon("settings.svg"),
         "settings preferences 设置", [this] { openSettings(); });
     add("查看快捷键一览", "操作 · 设置 → 快捷键", "",

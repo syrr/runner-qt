@@ -60,7 +60,7 @@ MainWindow::MainWindow() {
     openRow->addStretch();
     emptyLayout->addLayout(openRow);
     auto *emptyHint = new QLabel(
-        "从节点选择已有会话，或在节点行 + 新建\n"
+        "Ctrl+Shift+K 切换会话 · Ctrl+N / + 新建会话\n"
         "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
         "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+F 关闭标签\n"
         "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
@@ -2127,9 +2127,9 @@ int MainWindow::pickerHeight() {
             QString kind = pickerModel_->item(r)
                                ->data(kPickerKindRole)
                                .toString();
-            rows += kind == "node" ? 32
+            rows += kind == "node" || kind == "group" ? 36
                     : kind == "ask" ? 44
-                    : kind == "section" ? 26
+                    : kind == "section" || kind == "subsection" ? 26
                                         : 34;
         }
     int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
@@ -2414,6 +2414,10 @@ MainWindow::Shortcut MainWindow::classifyShortcut(QKeyEvent *key) const {
     case Qt::Key_P: return shift ? ShortcutPalette : ShortcutNone;
     case Qt::Key_H: return shift ? ShortcutHost : ShortcutNone;
     case Qt::Key_K: return shift ? ShortcutSession : ShortcutNone;
+    // Ctrl+N: new-session panel (boss 2026-12-26). Steals
+    // terminal Ctrl+N knowingly; inside palette/picker it
+    // still moves selection (their key handlers run first).
+    case Qt::Key_N: return shift ? ShortcutNone : ShortcutNewSession;
     case Qt::Key_Comma: return shift ? ShortcutNone : ShortcutSettings;
     case Qt::Key_Tab: return shift ? ShortcutPrevTab : ShortcutNextTab;
     case Qt::Key_Backtab: return ShortcutPrevTab;
@@ -2515,15 +2519,24 @@ bool MainWindow::handleShortcut(QKeyEvent *key) {
     Shortcut shortcut = classifyShortcut(key);
     if (shortcut == ShortcutNone) return false;
     if (shortcut == ShortcutPalette || shortcut == ShortcutHost ||
-        shortcut == ShortcutSession) {
+        shortcut == ShortcutSession ||
+        shortcut == ShortcutNewSession) {
         if (QApplication::activeModalWidget()) return false;
-        if (!overlay_ && !isVisible()) return false;
+        if (!overlay_ && !picker_ && !isVisible()) return false;
         if (key->type() == QEvent::KeyRelease ||
             key->isAutoRepeat())
             return true;
-        toggleOverlay(shortcut == ShortcutPalette   ? "palette"
-                      : shortcut == ShortcutSession ? "session"
-                                                    : "host");
+        if (shortcut == ShortcutSession) {
+            // Ctrl+Shift+K: grouped session panel （已打开 /
+            // 本机 / 节点…), same surface as the old + picker.
+            if (overlay_) closeOverlay(false);
+            showPicker();
+        } else if (shortcut == ShortcutNewSession) {
+            if (overlay_) closeOverlay(false);
+            showNewPicker();
+        } else
+            toggleOverlay(shortcut == ShortcutPalette ? "palette"
+                                                      : "host");
         return true;
     }
     if (overlay_ || picker_) return false; // keys belong to inputs

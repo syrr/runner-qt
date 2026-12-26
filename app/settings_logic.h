@@ -45,7 +45,8 @@ fullShortcuts() {
     return {
         {"Alt+T（可自定义）", "新建 cmd 终端标签（设置 → 快捷键可改/禁用；另可绑定新建 shell / pi）"},
         {"Ctrl+Shift+P", "命令面板（菜单：切换会话 / Computers / Chats / 设置 / 新建）"},
-        {"Ctrl+Shift+K", "切换会话（全部电脑）"},
+        {"Ctrl+Shift+K", "切换会话（分组面板：已打开 / 本机 / 各节点）"},
+        {"Ctrl+N", "新建会话（+ 同面板，按节点分组：智能体 / 终端）"},
         {"Ctrl+Shift+H", "切换节点（本机 → 在线已配对 → 在线未配对 → 离线）"},
         {"Alt+1…9 / Ctrl+1…9", "跳到第 1…9 个标签（按标签顺序，9 是第九个）"},
         {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},

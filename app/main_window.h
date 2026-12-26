@@ -513,7 +513,7 @@ public:
 // session) and session rows (status icon, title, 已打开 marker).
 // Model/view: QStandardItemModel + this delegate; row identity in
 // roles so refreshes can rebuild without losing the query.
-inline constexpr int kPickerKindRole = Qt::UserRole + 11; // node|chat|mission|ask|section|empty
+inline constexpr int kPickerKindRole = Qt::UserRole + 11; // node|group|chat|mission|ask|section|subsection|new|empty
 inline constexpr int kPickerHostRole = Qt::UserRole + 12;
 inline constexpr int kPickerSessionRole = Qt::UserRole + 13;
 inline constexpr int kPickerOpenRole = Qt::UserRole + 14;
@@ -540,9 +540,9 @@ public:
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &idx) const override {
         QString kind = idx.data(kPickerKindRole).toString();
-        int h = kind == "node" ? 36
+        int h = kind == "node" || kind == "group" ? 36
                 : kind == "ask" ? 44
-                : kind == "section" ? 26
+                : kind == "section" || kind == "subsection" ? 26
                                     : 34;
         return QSize(option.rect.width(), h);
     }
@@ -554,14 +554,14 @@ public:
         QString kind = idx.data(kPickerKindRole).toString();
         bool hovered = opt.state & (QStyle::State_Selected |
                                     QStyle::State_MouseOver);
-        if (kind == "node" && !hovered)
+        if ((kind == "node" || kind == "group") && !hovered)
             p->fillRect(r, uitheme::sectionBg());
         else if (hovered)
             p->fillRect(r, uitheme::hoverBg());
         p->save();
         QFont smallFont = opt.font;
         smallFont.setPointSizeF(smallFont.pointSizeF() * 0.85);
-        if (kind == "node") {
+        if (kind == "node" || kind == "group") {
             // Flat section分区: hairline above (except first
             // node) and below the header band.
             p->setPen(uitheme::sep());
@@ -613,7 +613,8 @@ public:
                 p->setFont(pf);
                 p->drawText(plus, Qt::AlignCenter, QStringLiteral("+"));
             }
-        } else if (kind == "mission" || kind == "section") {
+        } else if (kind == "mission" || kind == "section" ||
+                   kind == "subsection") {
             if (kind == "section") {
                 p->setPen(uitheme::sep());
                 p->drawLine(r.left() + 12, r.top(), r.right() - 12,
@@ -677,7 +678,7 @@ public:
                         p->fontMetrics().elidedText(
                             idx.data(kPickerSubRole).toString(),
                             Qt::ElideRight, w));
-        } else if (kind == "chat") {
+        } else if (kind == "chat" || kind == "new") {
             bool open = idx.data(kPickerOpenRole).toBool();
             // Status by icon colour alone (boss: no backing chip
             // or border). The icon is rendered 18px with a thicker
@@ -1043,6 +1044,11 @@ private:
     // of the active tab; node + creates then splits (boss
     // 2026-12-25: split menu consistent with + picker).
     bool pickerSplit_ = false;
+    // PickerMode: Sessions = Ctrl+Shift+K grouped panel
+    // （已打开 / 本机 / 节点…); New = + button / Ctrl+N
+    // new-session panel grouped by node （智能体 / 终端）.
+    enum PickerMode { PickerSessions, PickerNew };
+    PickerMode pickerMode_ = PickerSessions;
     // Hosts whose 已归档 section is expanded in the picker;
     // collapsed by default, search always shows matches.
     QSet<QString> pickerArchivedExpanded_;
@@ -1338,7 +1344,10 @@ private:
     // Node-row + opens the new-session menu. Model/view list;
     // keyboard: arrows/Ctrl+N/P, Enter, Esc.
     void showPicker(bool split = false,
-                    Qt::Orientation orientation = Qt::Horizontal);
+                    Qt::Orientation orientation = Qt::Horizontal,
+                    PickerMode mode = PickerSessions);
+    void showNewPicker() { showPicker(false, Qt::Horizontal, PickerNew); }
+    void refreshNewPicker();
     void closePicker(bool restoreFocus);
     int pickerHeight();
     void refreshPicker();
@@ -1437,6 +1446,7 @@ private:
         ShortcutNone = 0,
         ShortcutPalette,
         ShortcutSession,
+        ShortcutNewSession,
         ShortcutHost,
         ShortcutSettings,
         ShortcutNextTab,

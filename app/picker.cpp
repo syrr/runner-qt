@@ -1,12 +1,15 @@
 // MainWindow picker surface (split from main.cpp v0.23.31).
 #include "main_window.h"
+#include <algorithm>
 
-void MainWindow::showPicker(bool split, Qt::Orientation orientation) {
+void MainWindow::showPicker(bool split, Qt::Orientation orientation,
+                            PickerMode mode) {
     if (picker_) {
-        bool wasSplit = pickerSplit_;
+        bool same = pickerSplit_ == split && pickerMode_ == mode;
         closePicker(true);
-        if (wasSplit == split) return; // toggle same mode
+        if (same) return; // toggle same panel
     }
+    pickerMode_ = mode;
     pickerSplit_ = split;
     pickerSplitOrientation_ = orientation;
     if (overlay_) closeOverlay(false);
@@ -26,7 +29,10 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation) {
     pickerEdit_->setObjectName("pickerEdit");
     pickerEdit_->setAttribute(Qt::WA_InputMethodEnabled,
                               true);
-    pickerEdit_->setPlaceholderText(split ? "搜索会话（分屏）…" : "搜索会话…");
+    pickerEdit_->setPlaceholderText(
+        mode == PickerNew ? "搜索要新建的智能体 / 终端…"
+        : split           ? "搜索会话（分屏）…"
+                          : "搜索会话…");
     pickerEdit_->setClearButtonEnabled(true);
     layout->addWidget(pickerEdit_);
     pickerModel_ = new QStandardItemModel(frame);
@@ -47,8 +53,10 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation) {
     pickerFooter_ = new QLabel(frame);
     pickerFooter_->setObjectName("pickerFooter");
     pickerFooter_->setText(
-        split ? "↑↓ 选择 · Enter 移入分屏 · 节点行 + 新建并分屏 · Esc 关闭"
-              : "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
+        mode == PickerNew
+            ? "↑↓ 选择 · Enter 新建 · Esc 关闭"
+        : split ? "↑↓ 选择 · Enter 移入分屏 · 节点行 + 新建并分屏 · Esc 关闭"
+                : "↑↓ 选择 · Enter 打开 · 右键会话操作 · 节点行 + 新建 · Esc 关闭");
     layout->addWidget(pickerFooter_);
     connect(pickerEdit_, &QLineEdit::textChanged, this,
             [this] { refreshPicker(); });
@@ -153,6 +161,10 @@ void MainWindow::closePicker(bool restoreFocus) {
 
 void MainWindow::refreshPicker() {
     if (!pickerModel_ || !pickerList_) return;
+    if (pickerMode_ == PickerNew) {
+        refreshNewPicker();
+        return;
+    }
     QString query = pickerEdit_ ? pickerEdit_->text().trimmed()
                                 : QString();
     // Preserve selection across rebuilds (status ticks).
@@ -178,6 +190,91 @@ void MainWindow::refreshPicker() {
     };
     int sessionCount = 0;
     bool firstNode = true;
+    auto addChatRow = [&](const ChatInfo &chat, const QString &nodeName,
+                          const QString &hintOverride = QString()) {
+        ++sessionCount;
+        bool open = paneFor(chat.host, chat.session) != nullptr;
+        QColor color =
+            statusColor(chat.status, chat.unread, flashOn_);
+        QString label = displayTitle(chat.host, chat.session,
+                                     chat.title);
+        if (chat.isMissionMember() && !chat.handle.isEmpty() &&
+            !label.contains(chat.handle))
+            label = "@" + chat.handle + " · " + label;
+        auto *row = new QStandardItem(
+            QIcon(tintedPixmap(
+                chat.isShell() ? "terminal.svg" : "bot.svg",
+                color, 36, 2.75)),
+            label);
+        row->setData("chat", kPickerKindRole);
+        row->setData(chat.host, kPickerHostRole);
+        row->setData(chat.session, kPickerSessionRole);
+        row->setData(chat.missionId, kPickerMissionRole);
+        row->setData(open, kPickerOpenRole);
+        row->setData(sessionPinned(chat.host, chat.session),
+                     kPickerPinnedRole);
+        if (!hintOverride.isEmpty())
+            row->setData(hintOverride, kPickerHintRole);
+        else if (chat.archived)
+            row->setData(QStringLiteral("已归档"),
+                         kPickerHintRole);
+        QStringList tipParts{nodeName,
+                             statusLabel(chat.status,
+                                         chat.unread)};
+        if (chat.isMissionMember())
+            tipParts << "Mission：" + chat.missionTitle +
+                            (chat.handle.isEmpty()
+                                 ? QString()
+                                 : " · @" + chat.handle);
+        if (!chat.project.isEmpty()) tipParts << chat.project;
+        if (!chat.cwd.isEmpty()) tipParts << chat.cwd;
+        row->setToolTip(tipParts.join(" · "));
+        row->setEditable(false);
+        pickerModel_->appendRow(row);
+    };
+    // 已打开 group (boss 2026-12-26): every open pane, tab
+    // order, above the node groups; rows repeat under their
+    // node below. Hint carries the node name here.
+    {
+        QVector<QPair<ChatInfo, QString>> openRows;
+        QSet<QString> seen;
+        for (auto *tab : tabPages_)
+            for (auto *pane : tab->panes) {
+                QString key = pane->host + "|" + pane->session;
+                if (seen.contains(key)) continue;
+                seen.insert(key);
+                QString nodeName = pane->host == "local"
+                                       ? QStringLiteral("本机")
+                                       : hostNames_.value(pane->host,
+                                                          pane->host);
+                ChatInfo chat;
+                if (const ChatInfo *found =
+                        findChat(pane->host, pane->session))
+                    chat = *found;
+                else {
+                    chat.host = pane->host;
+                    chat.session = pane->session;
+                    chat.title = pane->title;
+                    chat.status = pane->status;
+                    chat.kind = pane->isShell ? "shell" : "agent";
+                    chat.unread = pane->unread;
+                }
+                if (matches(chatHay(chat, nodeName) + " 已打开"))
+                    openRows.append({chat, nodeName});
+            }
+        if (!openRows.isEmpty()) {
+            auto *header = new QStandardItem(QStringLiteral("已打开"));
+            header->setData("group", kPickerKindRole);
+            header->setData(true, kPickerOnlineRole);
+            header->setData(int(openRows.size()), kPickerCountRole);
+            header->setData(true, kPickerFirstNodeRole);
+            header->setEditable(false);
+            pickerModel_->appendRow(header);
+            firstNode = false;
+            for (const auto &entry : openRows)
+                addChatRow(entry.first, entry.second, entry.second);
+        }
+    }
     for (const QJsonObject &host : orderedHosts()) {
         QString id = host["id"].toString();
         QString name = host["name"].toString();
@@ -253,46 +350,15 @@ void MainWindow::refreshPicker() {
         if (!tip.isEmpty()) nodeRow->setToolTip(tip);
         nodeRow->setEditable(false);
         pickerModel_->appendRow(nodeRow);
-        auto addChatRow = [&](const ChatInfo &chat) {
-            ++sessionCount;
-            bool open = paneFor(chat.host, chat.session) != nullptr;
-            QColor color =
-                statusColor(chat.status, chat.unread, flashOn_);
-            QString label = displayTitle(chat.host, chat.session,
-                                         chat.title);
-            if (chat.isMissionMember() && !chat.handle.isEmpty() &&
-                !label.contains(chat.handle))
-                label = "@" + chat.handle + " · " + label;
-            auto *row = new QStandardItem(
-                QIcon(tintedPixmap(
-                    chat.isShell() ? "terminal.svg" : "bot.svg",
-                    color, 36, 2.75)),
-                label);
-            row->setData("chat", kPickerKindRole);
-            row->setData(chat.host, kPickerHostRole);
-            row->setData(chat.session, kPickerSessionRole);
-            row->setData(chat.missionId, kPickerMissionRole);
-            row->setData(open, kPickerOpenRole);
-            row->setData(sessionPinned(chat.host, chat.session),
-                         kPickerPinnedRole);
-            if (chat.archived)
-                row->setData(QStringLiteral("已归档"),
-                             kPickerHintRole);
-            QStringList tipParts{name,
-                                 statusLabel(chat.status,
-                                             chat.unread)};
-            if (chat.isMissionMember())
-                tipParts << "Mission：" + chat.missionTitle +
-                                (chat.handle.isEmpty()
-                                     ? QString()
-                                     : " · @" + chat.handle);
-            if (!chat.project.isEmpty()) tipParts << chat.project;
-            if (!chat.cwd.isEmpty()) tipParts << chat.cwd;
-            row->setToolTip(tipParts.join(" · "));
-            row->setEditable(false);
-            pickerModel_->appendRow(row);
-        };
-        for (const ChatInfo &chat : direct) addChatRow(chat);
+        // Node group order (boss 2026-12-26): 已打开 first,
+        // then status order (idle etc.), archived collapsed
+        // below. stable_sort keeps status order inside bands.
+        std::stable_sort(direct.begin(), direct.end(),
+                         [this](const ChatInfo &a, const ChatInfo &b) {
+                             return paneFor(a.host, a.session) &&
+                                    !paneFor(b.host, b.session);
+                         });
+        for (const ChatInfo &chat : direct) addChatRow(chat, name);
         for (const MissionRows &rows : missionRows) {
             const MissionInfo &mission = rows.mission;
             auto *header = new QStandardItem(
@@ -339,7 +405,7 @@ void MainWindow::refreshPicker() {
                 pickerModel_->appendRow(row);
             }
             for (const ChatInfo &chat : rows.members)
-                addChatRow(chat);
+                addChatRow(chat, name);
         }
         if (!shownArchived.isEmpty()) {
             // Collapsed by default (boss 2026-12-25); searching
@@ -367,7 +433,7 @@ void MainWindow::refreshPicker() {
             pickerModel_->appendRow(section);
             if (expanded)
                 for (const ChatInfo &chat : shownArchived)
-                    addChatRow(chat);
+                    addChatRow(chat, name);
         }
     }
     if (pickerModel_->rowCount() == 0) {
@@ -395,6 +461,160 @@ void MainWindow::refreshPicker() {
             firstChat = r;
     }
     if (select < 0) select = firstChat >= 0 ? firstChat : 0;
+    pickerList_->setCurrentIndex(pickerModel_->index(select, 0));
+    if (picker_ && picker_->isVisible())
+        picker_->resize(picker_->width(), pickerHeight());
+}
+
+// New-session panel (+ button / Ctrl+N, boss 2026-12-26):
+// grouped by node （本机 first via orderedHosts), each node
+// lists 智能体 (pi, …) then 终端 (pwsh/default shell, cmd, …).
+// Row identity: kind=new, mission role = create type
+// (agent|customAgent|terminal|customTerminal), session role
+// = runtime / command / custom name payload.
+void MainWindow::refreshNewPicker() {
+    QString query = pickerEdit_ ? pickerEdit_->text().trimmed()
+                                : QString();
+    QString selKey;
+    QModelIndex cur = pickerList_->currentIndex();
+    if (cur.isValid())
+        selKey = cur.data(kPickerKindRole).toString() + "|" +
+                 cur.data(kPickerHostRole).toString() + "|" +
+                 cur.data(kPickerSessionRole).toString() + "|" +
+                 cur.data(kPickerMissionRole).toString() + "|" +
+                 cur.data(kPickerAskRole).toString();
+    pickerModel_->clear();
+    auto matches = [&query](const QString &hay) {
+        return query.isEmpty() ||
+               hay.contains(query, Qt::CaseInsensitive);
+    };
+    struct NewRow {
+        QString type, payload, label, hint, icon;
+    };
+    bool firstNode = true;
+    for (const QJsonObject &host : orderedHosts()) {
+        QString id = host["id"].toString();
+        QString name = host["name"].toString();
+        bool self = hostIsSelf(host);
+        if (self && id != "local") continue; // no sessions there
+        bool online = host["online"].toBool() || self;
+        bool nodeMatches = matches(name);
+        QVector<NewRow> agents, terminals;
+        for (const auto &d : agentsForHost(id))
+            agents.append({"agent", d.spec.runtime, d.spec.label,
+                           d.spec.runtime, "bot.svg"});
+        for (const auto &a : loadCustomAgents())
+            agents.append({"customAgent", a.name,
+                           a.name + "（自定义）", a.runtime,
+                           "bot.svg"});
+        terminals.append({"terminal", "",
+                          QStringLiteral("主机默认 shell"),
+                          QStringLiteral("pwsh / 默认"),
+                          "terminal.svg"});
+        terminals.append({"terminal", "cmd", "cmd", "cmd",
+                          "terminal.svg"});
+        for (const auto &t : loadCustomTerminals())
+            terminals.append(
+                {"customTerminal", t.name,
+                 t.name + "（自定义）",
+                 t.command + (t.args.isEmpty() ? "" : " " + t.args),
+                 "terminal.svg"});
+        auto keep = [&](const QVector<NewRow> &rows) {
+            QVector<NewRow> out;
+            for (const NewRow &r : rows)
+                if (nodeMatches ||
+                    matches(r.label + " " + r.hint + " " + name +
+                            " 新建 new"))
+                    out.append(r);
+            return out;
+        };
+        agents = keep(agents);
+        terminals = keep(terminals);
+        if (!query.isEmpty() && agents.isEmpty() &&
+            terminals.isEmpty() && !nodeMatches)
+            continue;
+        QString route = routeShortLabel(hostRoutes_.value(id));
+        if (id == "local" && !online)
+            route = QStringLiteral("未运行");
+        if (route.isEmpty())
+            route = !online ? QStringLiteral("离线")
+                    : self  ? QStringLiteral("本机")
+                    : !pairedIds_.contains(id)
+                        ? QStringLiteral("未配对")
+                        : QStringLiteral("在线");
+        auto *nodeRow = new QStandardItem(name);
+        nodeRow->setData("node", kPickerKindRole);
+        nodeRow->setData(id, kPickerHostRole);
+        nodeRow->setData(false, kPickerPlusRole);
+        nodeRow->setData(route, kPickerRouteRole);
+        nodeRow->setData(online, kPickerOnlineRole);
+        nodeRow->setData(firstNode, kPickerFirstNodeRole);
+        firstNode = false;
+        nodeRow->setEditable(false);
+        pickerModel_->appendRow(nodeRow);
+        auto addSection = [&](const QString &label,
+                              const QVector<NewRow> &rows) {
+            if (rows.isEmpty()) return;
+            auto *section = new QStandardItem(label);
+            section->setData("subsection", kPickerKindRole);
+            section->setData(id, kPickerHostRole);
+            section->setEditable(false);
+            pickerModel_->appendRow(section);
+            for (const NewRow &r : rows) {
+                auto *row = new QStandardItem(
+                    QIcon(tintedPixmap(r.icon.toUtf8().constData(),
+                                       uitheme::amber(), 36, 2.75)),
+                    r.label);
+                row->setData("new", kPickerKindRole);
+                row->setData(id, kPickerHostRole);
+                row->setData(r.payload, kPickerSessionRole);
+                row->setData(r.type, kPickerMissionRole);
+                if (r.hint != r.label)
+                    row->setData(r.hint, kPickerHintRole);
+                row->setToolTip(QStringLiteral("在 %1 新建 %2")
+                                    .arg(name, r.label));
+                row->setEditable(false);
+                pickerModel_->appendRow(row);
+            }
+        };
+        if (online) {
+            addSection(QStringLiteral("智能体"), agents);
+            addSection(QStringLiteral("终端"), terminals);
+        } else {
+            auto *row = new QStandardItem(
+                id == "local"
+                    ? QStringLiteral("本地 Runner 未运行，请打开官方 Runner")
+                    : QStringLiteral("节点离线 / 未配对，点击节点连接"));
+            row->setData("empty", kPickerKindRole);
+            row->setData(id, kPickerHostRole);
+            row->setEditable(false);
+            pickerModel_->appendRow(row);
+        }
+    }
+    if (pickerModel_->rowCount() == 0) {
+        auto *row = new QStandardItem(
+            query.isEmpty() ? "暂无节点（列表尚未到达）"
+                            : "无匹配项");
+        row->setData("empty", kPickerKindRole);
+        row->setEnabled(false);
+        row->setEditable(false);
+        pickerModel_->appendRow(row);
+    }
+    int select = -1, firstNew = -1;
+    for (int r = 0; r < pickerModel_->rowCount(); ++r) {
+        QStandardItem *item = pickerModel_->item(r);
+        QString key = item->data(kPickerKindRole).toString() + "|" +
+                      item->data(kPickerHostRole).toString() + "|" +
+                      item->data(kPickerSessionRole).toString() +
+                      "|" +
+                      item->data(kPickerMissionRole).toString() +
+                      "|" + item->data(kPickerAskRole).toString();
+        if (!selKey.isEmpty() && key == selKey) select = r;
+        if (firstNew < 0 &&
+            item->data(kPickerKindRole).toString() == "new")
+            firstNew = r;
+    }
+    if (select < 0) select = firstNew >= 0 ? firstNew : 0;
     pickerList_->setCurrentIndex(pickerModel_->index(select, 0));
     if (picker_ && picker_->isVisible())
         picker_->resize(picker_->width(), pickerHeight());
@@ -494,6 +714,31 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
                 openInSplit(copy, orient);
             else
                 openChat(copy);
+        });
+    } else if (kind == "new") {
+        QString type = idx.data(kPickerMissionRole).toString();
+        QString payload = idx.data(kPickerSessionRole).toString();
+        QTimer::singleShot(0, this, [this, host, type, payload] {
+            closePicker(false);
+            if (type == "agent")
+                createAgent(host, payload, {});
+            else if (type == "customAgent") {
+                for (const auto &a : loadCustomAgents())
+                    if (a.name == payload) {
+                        createCustomAgent(host, a);
+                        break;
+                    }
+            } else if (type == "customTerminal") {
+                for (const auto &t : loadCustomTerminals())
+                    if (t.name == payload) {
+                        createTerminal(
+                            host,
+                            t.command +
+                                (t.args.isEmpty() ? "" : " " + t.args));
+                        break;
+                    }
+            } else
+                createTerminal(host, payload);
         });
     } else if (kind == "section") {
         // Toggle this host's archived section; during search

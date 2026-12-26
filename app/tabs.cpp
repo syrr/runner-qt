@@ -65,10 +65,10 @@ void MainWindow::buildTitleBar(QWidget *center) {
     plusButton_->setIcon(runnerIcon("plus.svg"));
     plusButton_->setIconSize(QSize(16, 16));
     plusButton_->setFixedSize(36, 38);
-    plusButton_->setToolTip("打开会话");
+    plusButton_->setToolTip("新建会话 (Ctrl+N)");
     plusButton_->setFocusPolicy(Qt::NoFocus);
     connect(plusButton_, &QAbstractButton::clicked, this,
-            [this] { showPicker(); });
+            [this] { showNewPicker(); });
     row->addWidget(plusButton_);
     settingsButton_ =
         new TitleBarButton(TitleBarButton::Kind::Tool, bar);
