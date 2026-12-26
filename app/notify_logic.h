@@ -57,8 +57,17 @@ public:
     // notification to show, or None for baseline / duplicate /
     // suppressed / non-notifiable transitions. Always records the
     // state as the new baseline.
+    // Cooldown per session+kind: status/unread can flap on
+    // overview ticks (working<->idle, unread cleared then set
+    // again), re-firing the same toast every few seconds while
+    // unseen (boss 2026-12-26: same message flashing ~6s).
+    // One toast per session+kind per cooldown window; a
+    // different kind (error after completed) still fires.
+    static constexpr long long kCooldownMs = 120000;
+
     Kind observe(const std::string &host, const std::string &session,
-                 const SessionState &next, bool suppress = false) {
+                 const SessionState &next, bool suppress = false,
+                 long long nowMs = -1) {
         std::string key = host + '\x1f' + session;
         auto it = states_.find(key);
         if (it == states_.end()) {
@@ -67,7 +76,17 @@ public:
         }
         Kind kind = classify(it->second, next);
         it->second = next;
-        return suppress ? Kind::None : kind;
+        if (suppress || kind == Kind::None) return Kind::None;
+        if (nowMs >= 0) {
+            std::string ckey = key + '\x1f' +
+                               std::to_string(int(kind));
+            auto cit = lastNotified_.find(ckey);
+            if (cit != lastNotified_.end() &&
+                nowMs - cit->second < kCooldownMs)
+                return Kind::None;
+            lastNotified_[ckey] = nowMs;
+        }
+        return kind;
     }
 
     // Forget sessions of `host` that are no longer present (overview
@@ -76,6 +95,21 @@ public:
     void retainOnly(const std::string &host,
                     const std::set<std::string> &sessions) {
         const std::string prefix = host + '\x1f';
+        for (auto it = lastNotified_.begin();
+             it != lastNotified_.end();) {
+            // key = host US session US kind
+            bool mine = it->first.rfind(prefix, 0) == 0;
+            std::string session;
+            if (mine) {
+                std::string rest =
+                    it->first.substr(prefix.size());
+                session = rest.substr(0, rest.rfind('\x1f'));
+            }
+            if (mine && sessions.count(session) == 0)
+                it = lastNotified_.erase(it);
+            else
+                ++it;
+        }
         for (auto it = states_.begin(); it != states_.end();) {
             if (it->first.rfind(prefix, 0) == 0 &&
                 sessions.count(it->first.substr(prefix.size())) == 0)
@@ -87,6 +121,7 @@ public:
 
 private:
     std::map<std::string, SessionState> states_;
+    std::map<std::string, long long> lastNotified_;
 };
 
 } // namespace notify_logic

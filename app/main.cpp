@@ -880,8 +880,22 @@ void MainWindow::initNotifications() {
 }
 
 void MainWindow::openNotifiedSession(const QString &host, const QString &session) {
+    // Foreground first: openChat/focusPane on a minimized or
+    // hidden window switches the tab invisibly and the click
+    // looks dead (boss 2026-12-26).
+    focusWindow();
     if (!host.isEmpty() && !session.isEmpty()) {
-        if (const ChatInfo *found = findChat(host, session)) {
+        const ChatInfo *found = findChat(host, session);
+        if (!found) {
+            // Host key may differ from the toast's (local vs
+            // delegate identity); session ids are unique enough
+            // to fall back to any host carrying it.
+            for (auto it = chatsByHost_.constBegin();
+                 it != chatsByHost_.constEnd() && !found; ++it)
+                for (const auto &chat : it.value())
+                    if (chat.session == session) { found = &chat; break; }
+        }
+        if (found) {
             ChatInfo chat = *found;
             openChat(chat);
         } else {
@@ -1015,7 +1029,8 @@ void MainWindow::collectNotification(const ChatInfo &chat,
                    isVisible() && isActiveWindow() && !isMinimized();
     notify_logic::Kind kind = notifyTracker_.observe(
         chat.host.toStdString(), chat.session.toStdString(),
-        {chat.status.toStdString(), chat.unread}, viewing);
+        {chat.status.toStdString(), chat.unread}, viewing,
+        QDateTime::currentMSecsSinceEpoch());
     if (kind != notify_logic::Kind::None) {
         QString title = displayTitle(chat.host, chat.session,
                                      chat.title);
