@@ -111,6 +111,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include "glyph_cache.h"
 #include "lazy_attach_logic.h"
 #include "memory_guard_logic.h"
+#include "controller_logic.h"
 #include "pending_create_logic.h"
 #include "shortcut_logic.h"
 #include "scrollback_budget.h"
@@ -298,6 +299,12 @@ struct SessionPane : QWidget {
     int attachErrorRetries = 0; // attach-error retries this attach
     qint64 attachRetryAfterMs = 0; // memory-guard retry backoff gate
     TerminalWidget *term = nullptr;
+    // Viewport-controller banner (iOS parity): shown while
+    // another device/desktop holds the terminal size.
+    QWidget *controlBanner = nullptr;
+    QLabel *controlLabel = nullptr;
+    QPushButton *takeControlButton = nullptr;
+    QString controllerKind; // you/desktop/browser/none/""
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;
 
@@ -326,6 +333,26 @@ struct SessionPane : QWidget {
         row->addWidget(closeBtn);
         header->hide(); // shown only while the tab is split
         layout->addWidget(header);
+        controlBanner = new QWidget(this);
+        controlBanner->setObjectName("controlBanner");
+        controlBanner->setFixedHeight(30);
+        auto *crow = new QHBoxLayout(controlBanner);
+        crow->setContentsMargins(10, 0, 6, 0);
+        crow->setSpacing(8);
+        controlLabel = new QLabel(controlBanner);
+        crow->addWidget(controlLabel, 1);
+        takeControlButton = new QPushButton(
+            QStringLiteral("接管尺寸"), controlBanner);
+        takeControlButton->setFocusPolicy(Qt::NoFocus);
+        crow->addWidget(takeControlButton);
+        controlBanner->setStyleSheet(
+            uitheme::dark()
+                ? "#controlBanner { background: #4a3a1e; }"
+                  "#controlBanner QLabel { color: #f5d9a8; }"
+                : "#controlBanner { background: #fdf0d5; }"
+                  "#controlBanner QLabel { color: #7a5410; }");
+        controlBanner->hide();
+        layout->addWidget(controlBanner);
         term = new TerminalWidget(this);
         layout->addWidget(term, 1);
         setMinimumWidth(160);
@@ -368,10 +395,26 @@ struct SessionPane : QWidget {
         if (placeholderShown && placeholderNote == note + "|" + title)
             return;
         placeholderShown = true;
+        controlBanner->hide();
         placeholderNote = note + "|" + title;
         term->resetTerminal();
         term->feed(("\r\n  " + title + "\r\n  " + note + "\r\n").toUtf8(),
                    false); // placeholder, not session output
+    }
+    // Controller state from resized/snapshot events. Unknown
+    // (empty) leaves the banner as-is: old hosts omit it.
+    void setController(const QString &kind, const QString &name) {
+        if (kind.isEmpty()) return;
+        controllerKind = kind;
+        const std::string k = kind.toStdString();
+        if (controller_logic::showBanner(k)) {
+            controlLabel->setText(QString::fromStdString(
+                controller_logic::bannerText(
+                    k, name.toStdString())));
+            controlBanner->show();
+        } else {
+            controlBanner->hide();
+        }
     }
     void clearPlaceholder() {
         placeholderShown = false;

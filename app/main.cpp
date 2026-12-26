@@ -415,6 +415,11 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                         "session=%2").arg(host, pane->session.left(8)));
                 return;
             }
+            {
+                const QJsonObject ctl = ev["controller"].toObject();
+                pane->setController(ctl["kind"].toString(),
+                                    ctl["name"].toString());
+            }
             if (perf_log::enabled()) {
                 ++perfSnapshotCount_;
                 perf_log::write(QStringLiteral(
@@ -502,11 +507,16 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         }
     } else if (type == "resized") {
         // Host accepted a (possibly other-controller) size:
-        // adopt it so cursor/content mapping stays true.
-        if (SessionPane *pane = paneFor(host, ev["session"].toString());
-            pane && paneInCurrentTab(pane))
-            pane->term->setGridSize(ev["cols"].toInt(),
-                                    ev["rows"].toInt());
+        // adopt it so cursor/content mapping stays true, and
+        // surface who holds the size (iOS banner + 接管尺寸).
+        if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
+            const QJsonObject ctl = ev["controller"].toObject();
+            pane->setController(ctl["kind"].toString(),
+                                ctl["name"].toString());
+            if (paneInCurrentTab(pane) && ev["cols"].toInt() > 0)
+                pane->term->setGridSize(ev["cols"].toInt(),
+                                        ev["rows"].toInt());
+        }
     } else if (type == "output") {
         if (SessionPane *pane = paneFor(host, ev["session"].toString())) {
             // Background panes are detached; any in-flight
@@ -2690,6 +2700,15 @@ SessionPane *MainWindow::makePane(const QString &host, const QString &session,
     // Pane FocusIn tracking: application event filter.
     connect(pane->closeButton, &QToolButton::clicked, this,
             [this, pane] { closePane(pane); });
+    connect(pane->takeControlButton, &QPushButton::clicked, this,
+            [this, pane] {
+                sendCommand({{"cmd", "takeControl"},
+                             {"host", pane->host},
+                             {"session", pane->session},
+                             {"cols", pane->term->desiredCols()},
+                             {"rows", pane->term->desiredRows()}});
+                pane->term->setFocus();
+            });
     // Read host/session from the pane at send time: restart
     // retargets pane->session in place, and a cached copy
     // kept sending keystrokes to the dead session (audit

@@ -85,6 +85,22 @@ pub fn delegate_request_allowed(name: &str) -> bool {
 }
 
 /// Daemon terminal address for a delegate session.
+/// Normalize a daemon TerminalController ({kind:desktop|browser|
+/// none, name?}) to the companion shape Qt/iOS consume
+/// ({kind:you|desktop|browser|none, name?}): on the local pipe
+/// "desktop" is us (the local desktop control group; delegate
+/// remote maps companion You->Desktop and host-desktop/other
+/// devices->Browser{name}), so desktop means we hold the size.
+pub fn normalize_controller(v: &Value) -> Value {
+    match v["kind"].as_str().unwrap_or("") {
+        "desktop" => json!({"kind": "you"}),
+        "browser" => json!({"kind": "browser",
+            "name": v["name"].as_str().unwrap_or("其他设备")}),
+        "none" => json!({"kind": "none"}),
+        _ => Value::Null,
+    }
+}
+
 pub fn remote_address(host: &str, session: &str) -> String {
     format!("remote:{host}:{session}")
 }
@@ -1435,6 +1451,11 @@ impl Session {
                 let unfinished = bin.u64()?;
                 let preceding = char::from_u32(bin.u32()?)
                     .map(|c| c.to_string()).unwrap_or_default();
+                // Trailing SnapshotHeaderMeta JSON {title_stack,
+                // controller}; tolerant: old daemons may omit it.
+                let controller = serde_json::from_slice::<Value>(bin.0)
+                    .map(|m| normalize_controller(&m["controller"]))
+                    .unwrap_or(Value::Null);
                 let mut flush = None;
                 if let Some(attach) = self.attaches.get_mut(&id) {
                     attach.subscriber = subscriber;
@@ -1452,6 +1473,7 @@ impl Session {
                         "format": format, "unavailable": unavailable,
                         "unfinishedLen": unfinished,
                         "precedingChar": preceding,
+                        "controller": controller,
                     }));
                 }
                 if let Some((host, session, c, r)) = flush {
@@ -1557,10 +1579,16 @@ impl Session {
                 let _seq = bin.u64()?;
                 let cols = bin.u16()?;
                 let rows = bin.u16()?;
+                let _cell_w = bin.u16().unwrap_or(0);
+                let _cell_h = bin.u16().unwrap_or(0);
+                let controller = serde_json::from_slice::<Value>(bin.0)
+                    .map(|v| normalize_controller(&v))
+                    .unwrap_or(Value::Null);
                 if let Some(attach) = self.attaches.get(&id) {
                     crate::emit(json!({"event":"resized",
                         "host":attach.host.clone(),
-                        "session":attach.session.clone(),"cols":cols,"rows":rows}));
+                        "session":attach.session.clone(),"cols":cols,
+                        "rows":rows,"controller":controller}));
                 }
             }
             RESYNC => {
@@ -1651,7 +1679,11 @@ impl Session {
                 emit_error_host(host, "unpair",
                     "委托模式下请在官方 Runner 中管理配对");
             }
-            "openSession" => self.attach(host, session, cols, rows),
+            // Take over size: re-attach carries take_control=true
+            // in the RemoteTerminal config (remote_take_control
+            // stays out of the allowlist). Snapshot refreshes.
+            "openSession" | "takeControl" =>
+                self.attach(host, session, cols, rows),
             "closeSession" => self.detach(host, session),
             "resize" => self.resize_attach(host, session, cols, rows),
             "input" => {
@@ -1725,6 +1757,16 @@ impl Session {
             }
             "resize" => self.resize_attach(LOCAL_HOST, session,
                                            cols, rows),
+            "takeControl" => {
+                // Official desktop take-back op: sets controller
+                // to the desktop group at our size; the daemon
+                // pushes resized{controller:desktop} to all.
+                let _ = self.request("terminal_take_back", json!({
+                    "session_id": session, "cols": cols,
+                    "rows": rows, "cell_width": 9,
+                    "cell_height": 18,
+                }), "takeControl");
+            }
             "createChat" => {
                 let mut args = json!({
                     "runtime": cmd["runtime"].as_str().unwrap_or("pi"),
@@ -2182,6 +2224,18 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_normalizes_to_companion_shape() {
+        assert_eq!(normalize_controller(&json!({"kind":"desktop"})),
+                   json!({"kind":"you"}));
+        assert_eq!(normalize_controller(
+            &json!({"kind":"browser","channel":3,"name":"iPhone"})),
+            json!({"kind":"browser","name":"iPhone"}));
+        assert_eq!(normalize_controller(&json!({"kind":"none"})),
+                   json!({"kind":"none"}));
+        assert!(normalize_controller(&json!({})).is_null());
+    }
 
     /// #6 regression: a silent fake daemon (welcome, then
     /// waits for the client request) must not block the

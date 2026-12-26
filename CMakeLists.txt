@@ -445,6 +445,10 @@ add_test(NAME unread-logic COMMAND unread-logic-test)
 add_executable(memory-guard-logic-test tests/memory_guard_logic_test.cpp)
 add_test(NAME memory-guard-logic COMMAND memory-guard-logic-test)
 
+add_executable(controller-logic-test tests/controller_logic_test.cpp)
+target_include_directories(controller-logic-test PRIVATE app)
+add_test(NAME controller-logic COMMAND controller-logic-test)
+
 add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
 target_include_directories(lazy-attach-logic-test PRIVATE app)
 add_test(NAME lazy-attach-logic COMMAND lazy-attach-logic-test)

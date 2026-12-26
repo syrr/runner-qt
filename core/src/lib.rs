@@ -569,6 +569,7 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
         // Remote hosts are the local runnerd's computers.
         match cmd["cmd"].as_str().unwrap_or("") {
             "connect" | "pair" | "unpair" | "openSession" | "resize"
+            | "takeControl"
             | "closeSession" | "createChat" | "createShell"
             | "deleteChat" | "resumeSession" | "forkSession"
             | "restartSession" | "stopSession" | "markViewed"
@@ -631,6 +632,9 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                 "history":history}), "attach");
         }
         "resize" => send_to_host(host, json!({"type":"viewport","session":session,
+            "cols":cols,"rows":rows}), ""),
+        "takeControl" => send_to_host(host,
+            json!({"type":"takeControl","session":session,
             "cols":cols,"rows":rows}), ""),
         "closeSession" => send_to_host(host, json!({"type":"detach","session":session}), ""),
         "createChat" | "createShell" | "deleteChat" | "resumeSession"

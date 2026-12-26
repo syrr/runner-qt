@@ -75,6 +75,11 @@ public:
     bool restoreGhosttySnapshot(const QByteArray &data);
     int cols() const { return cols_; }
     int rows() const { return rows_; }
+    // Grid this widget wants (geometry-derived), vs cols_ which
+    // may be a foreign controller's host grid. Take-over sends
+    // the desired size.
+    int desiredCols() const;
+    int desiredRows() const;
     // Snapshot restore: the host reports the last printed char before
     // the unfinished tail (for REP). libghostty-vt tracks the preceding
     // grapheme itself for everything fed through feed(), so this is

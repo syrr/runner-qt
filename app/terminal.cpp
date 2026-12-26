@@ -727,6 +727,13 @@ void TerminalWidget::setGridSize(int cols, int rows) {
     update();
 }
 
+int TerminalWidget::desiredCols() const {
+    return qMax(20, int((width() - 2 * padX()) / cellWf_));
+}
+int TerminalWidget::desiredRows() const {
+    return qMax(8, height() / cellH_);
+}
+
 void TerminalWidget::applyGridFromWidget() {
     resizePending_ = false;
     if (resizeTimer_) resizeTimer_->stop();
