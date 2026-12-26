@@ -3533,8 +3533,8 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                 showToast("已复制目录：" + cwd);
             });
         } else {
-            QAction *none =
-                menu.addAction("复制当前目录（未知）");
+            QAction *none = menu.addAction(
+                "复制当前目录（未知）");
             none->setEnabled(false);
         }
     }
