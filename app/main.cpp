@@ -2187,10 +2187,10 @@ int MainWindow::pickerHeight() {
             QString kind = pickerModel_->item(r)
                                ->data(kPickerKindRole)
                                .toString();
-            rows += kind == "node" || kind == "group" ? 36
-                    : kind == "ask" ? 44
-                    : kind == "section" || kind == "subsection" ? 26
-                                        : 34;
+            rows += kind == "node" || kind == "group" ? 30
+                    : kind == "ask" ? 38
+                    : kind == "section" || kind == "subsection" ? 22
+                                        : 30;
         }
     int edit = pickerEdit_ ? pickerEdit_->sizeHint().height() : 40;
     int footer =

@@ -540,10 +540,12 @@ public:
     QSize sizeHint(const QStyleOptionViewItem &option,
                    const QModelIndex &idx) const override {
         QString kind = idx.data(kPickerKindRole).toString();
-        int h = kind == "node" || kind == "group" ? 36
-                : kind == "ask" ? 44
-                : kind == "section" || kind == "subsection" ? 26
-                                    : 34;
+        // Compact rows (boss 2026-12-26): both K and new
+        // panels share this delegate.
+        int h = kind == "node" || kind == "group" ? 30
+                : kind == "ask" ? 38
+                : kind == "section" || kind == "subsection" ? 22
+                                    : 30;
         return QSize(option.rect.width(), h);
     }
     void paint(QPainter *p, const QStyleOptionViewItem &option,
