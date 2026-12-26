@@ -133,7 +133,12 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
               this, QPoint(plusButton_->width(),
                            plusButton_->height()))
         : QPoint(this->width(), 38);
-    int x = qMax(0, anchor.x() - width);
+    // Ctrl+Shift+K grouped panel is horizontally centred
+    // (boss 2026-12-26); the new-session (+ / Ctrl+N) and
+    // split pickers stay anchored under the + button.
+    bool centred = mode == PickerSessions && !split;
+    int x = centred ? qMax(0, (this->width() - width) / 2)
+                    : qMax(0, anchor.x() - width);
     frame->move(x, anchor.y());
     setTerminalImeSuspended(true);
     frame->show();

@@ -778,9 +778,16 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
                      height() - toast_->height() - 16);
     if (overlay_)
         overlay_->move((width() - overlay_->width()) / 2, 56);
-    if (picker_)
-        picker_->move(qMax(0, width() - picker_->width() - 8),
+    if (picker_) {
+        // Keep the Ctrl+Shift+K panel centred on resize;
+        // new/split pickers stay right-anchored.
+        bool centred = pickerMode_ == PickerSessions &&
+                       !pickerSplit_;
+        picker_->move(centred
+                          ? qMax(0, (width() - picker_->width()) / 2)
+                          : qMax(0, width() - picker_->width() - 8),
                       38);
+    }
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
