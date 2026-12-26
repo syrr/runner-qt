@@ -40,6 +40,7 @@
 #include "glyph_cache.h"
 #include "memory_guard_logic.h"
 #include "perf_log.h"
+#include "selection_geometry_logic.h"
 #include "url_detect.h"
 
 #ifndef GHOSTTY_STATIC
@@ -282,7 +283,8 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent) {
                                                ? 0
                                                : qMax(0, rows_ - 1))};
         GhosttySelectionGestureGeometry geo{uint32_t(cols_), uint32_t(cellW_),
-                                            0, uint32_t(height())};
+                                            uint32_t(padX()),
+                                            uint32_t(height())};
         ghostty_selection_gesture_event_set(
             tick, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_VIEWPORT, &vp);
         ghostty_selection_gesture_event_set(
@@ -2441,6 +2443,17 @@ QPoint TerminalWidget::cellAt(const QPoint &pos) const {
                   qBound(0, pos.y() / cellH_, rows_ - 1));
 }
 
+// libghostty geometry APIs take integer cell_width; rescale x
+// into that space so column + within-cell fraction survive
+// (selection_geometry_logic.h). Raw x with rounded cellW made
+// the selection threshold phase drift per column, and shell
+// padding was not declared, offsetting drag selection by a
+// cell (boss 2026-12-26).
+static double syntheticGestureX(double x, int pad, qreal cellWf,
+                                int cellW) {
+    return selection_geometry_logic::syntheticX(x, pad, cellWf, cellW);
+}
+
 bool TerminalWidget::gridRefAt(const QPoint &pos, void *outRef) const {
     QPoint cell = cellAt(pos);
     GhosttyPoint point{};
@@ -2458,7 +2471,11 @@ bool TerminalWidget::encodeMouse(int action, int button,
     ghostty_mouse_encoder_set_from_terminal(mouseEnc_, term_);
     GhosttyMouseEncoderSize size{};
     size.size = sizeof(size);
-    size.screen_width = uint32_t(qMax(1, width() - 2 * padX()));
+    // Integer cell_width again: report the grid in synthetic
+    // integer-cell space (cols * cellW) with the position
+    // rescaled below, or the reported column drifts from the
+    // painted glyph at larger columns (same root as selection).
+    size.screen_width = uint32_t(qMax(1, cols_ * cellW_));
     size.screen_height = uint32_t(height());
     size.cell_width = uint32_t(cellW_);
     size.cell_height = uint32_t(cellH_);
@@ -2475,7 +2492,10 @@ bool TerminalWidget::encodeMouse(int action, int button,
     else
         ghostty_mouse_event_clear_button(mouseEvent_);
     ghostty_mouse_event_set_mods(mouseEvent_, toMods(mods));
-    GhosttyMousePosition mp{float(pos.x() - padX()), float(pos.y())};
+    GhosttyMousePosition mp{
+        float(syntheticGestureX(pos.x(), padX(), cellWf_, cellW_) -
+              padX()),
+        float(pos.y())};
     ghostty_mouse_event_set_position(mouseEvent_, mp);
     uint8_t buf[64];
     size_t written = 0;
@@ -2516,7 +2536,9 @@ void TerminalWidget::gesturePress(const QPoint &pos) {
             nullptr, &ev, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS) !=
         GHOSTTY_SUCCESS)
         return;
-    GhosttySurfacePosition p{double(pos.x()), double(pos.y())};
+    GhosttySurfacePosition p{syntheticGestureX(pos.x(), padX(), cellWf_,
+                                               cellW_),
+                             double(pos.y())};
     uint64_t nowNs = uint64_t(QDateTime::currentMSecsSinceEpoch()) * 1000000;
     double repeatDistance = cellW_ * 2;
     uint64_t repeatIntervalNs =
@@ -2551,8 +2573,11 @@ void TerminalWidget::gestureDrag(const QPoint &pos) {
             nullptr, &ev, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG) !=
         GHOSTTY_SUCCESS)
         return;
-    GhosttySurfacePosition p{double(pos.x()), double(pos.y())};
-    GhosttySelectionGestureGeometry geo{uint32_t(cols_), uint32_t(cellW_), 0,
+    GhosttySurfacePosition p{syntheticGestureX(pos.x(), padX(), cellWf_,
+                                               cellW_),
+                             double(pos.y())};
+    GhosttySelectionGestureGeometry geo{uint32_t(cols_), uint32_t(cellW_),
+                                        uint32_t(padX()),
                                         uint32_t(height())};
     ghostty_selection_gesture_event_set(
         ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);

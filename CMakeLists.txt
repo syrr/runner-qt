@@ -449,6 +449,12 @@ add_executable(controller-logic-test tests/controller_logic_test.cpp)
 target_include_directories(controller-logic-test PRIVATE app)
 add_test(NAME controller-logic COMMAND controller-logic-test)
 
+add_executable(selection-geometry-logic-test
+               tests/selection_geometry_logic_test.cpp)
+target_include_directories(selection-geometry-logic-test PRIVATE app)
+add_test(NAME selection-geometry-logic
+         COMMAND selection-geometry-logic-test)
+
 add_executable(lazy-attach-logic-test tests/lazy_attach_logic_test.cpp)
 target_include_directories(lazy-attach-logic-test PRIVATE app)
 add_test(NAME lazy-attach-logic COMMAND lazy-attach-logic-test)
