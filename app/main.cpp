@@ -758,6 +758,9 @@ void MainWindow::changeEvent(QEvent *event) {
     }
     // Returning to the window views the current tab: clear
     // its unread now (not on background attach/overview).
+    if (event->type() == QEvent::ActivationChange &&
+        isActiveWindow())
+        stopTaskbarFlash();
     if (event->type() == QEvent::ActivationChange ||
         event->type() == QEvent::WindowStateChange)
         markActiveTabViewed();
@@ -863,6 +866,8 @@ void MainWindow::initNotifications() {
     notifyNeedsYou_ = ns.value("notifications/needsYou", true).toBool();
     notifyError_ = ns.value("notifications/error", true).toBool();
     notifySound_ = ns.value("notifications/sound", true).toBool();
+    notifyTaskbarFlash_ =
+        ns.value("notifications/taskbarFlash", true).toBool();
     // WinRT toast identity: set the process AUMID now (cheap,
     // taskbar grouping); the Start Menu shortcut is created /
     // repaired automatically shortly after startup (v0.21.0:
@@ -945,6 +950,31 @@ bool MainWindow::showWinToast(const QString &title, const QString &body,
                 .arg(lastToastError_));
     }
     return ok;
+}
+
+void MainWindow::flashTaskbarForAttention() {
+#ifdef Q_OS_WIN
+    HWND hwnd = reinterpret_cast<HWND>(winId());
+    if (!hwnd || !IsWindow(hwnd)) return;
+    // FLASHW_TIMERNOFG: keep flashing the taskbar button (and
+    // caption) until the window comes to the foreground; the
+    // count is ignored in this mode. Activation also sends
+    // FLASHW_STOP explicitly (changeEvent), so a flash started
+    // while minimized cannot outlive the user's return.
+    FLASHWINFO flash{sizeof(flash), hwnd,
+                     FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
+    FlashWindowEx(&flash);
+#endif
+}
+
+void MainWindow::stopTaskbarFlash() {
+#ifdef Q_OS_WIN
+    if (!windowHandle()) return;
+    HWND hwnd = reinterpret_cast<HWND>(winId());
+    if (!hwnd || !IsWindow(hwnd)) return;
+    FLASHWINFO flash{sizeof(flash), hwnd, FLASHW_STOP, 0, 0};
+    FlashWindowEx(&flash);
+#endif
 }
 
 void MainWindow::sendTestNotification() {
@@ -1063,6 +1093,14 @@ void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
         if (on) items.append(item);
     }
     if (items.isEmpty() || !notificationsEnabled_) return;
+    for (const auto &item : items) {
+        if (notify_logic::shouldFlashTaskbar(
+                item.kind, notifyTaskbarFlash_, isVisible(),
+                isActiveWindow(), isMinimized())) {
+            flashTaskbarForAttention();
+            break;
+        }
+    }
     // WinRT toast (Action Center); in-app toast fallback.
     {
         QString title, body;

@@ -977,7 +977,8 @@ private:
     bool flashOn_ = true;
     bool notificationsEnabled_ = true;
     bool notifyCompleted_ = true, notifyNeedsYou_ = true,
-         notifyError_ = true, notifySound_ = true;
+         notifyError_ = true, notifySound_ = true,
+         notifyTaskbarFlash_ = true;
     TerminalWidget::Settings termSettings_ = TerminalWidget::loadSettings();
     bool followHostPalette_ =
         QSettings().value("terminal/followHostPalette", false).toBool();
@@ -1090,6 +1091,12 @@ private:
                       const QString &host, const QString &session);
 
     void sendTestNotification();
+    // Windows taskbar attention (FlashWindowEx) for
+    // needsYou/error while the window is background/minimized;
+    // stops when the window is activated. Setting:
+    // notifications/taskbarFlash, default on.
+    void flashTaskbarForAttention();
+    void stopTaskbarFlash();
 
     // Bring `w` to the foreground and give it keyboard focus.
     //

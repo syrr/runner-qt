@@ -104,6 +104,16 @@ int main() {
     CHECK(c.observe("h", "s", st("idle", true), false, 132000) ==
           Kind::Completed);
 
+    // Taskbar flash: needsYou/error only, setting-gated, and
+    // only when the window is not already in front of the user.
+    CHECK(shouldFlashTaskbar(Kind::NeedsYou, true, true, false, false));
+    CHECK(shouldFlashTaskbar(Kind::Error, true, true, true, true));
+    CHECK(shouldFlashTaskbar(Kind::NeedsYou, true, false, false, false));
+    CHECK(!shouldFlashTaskbar(Kind::NeedsYou, true, true, true, false));
+    CHECK(!shouldFlashTaskbar(Kind::Completed, true, true, false, false));
+    CHECK(!shouldFlashTaskbar(Kind::NeedsYou, false, true, false, false));
+    CHECK(!shouldFlashTaskbar(Kind::None, true, true, false, false));
+
     if (failures == 0) std::printf("notify_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;
 }

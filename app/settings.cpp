@@ -473,6 +473,9 @@ void MainWindow::openSettings(int page) {
     notifySubs.append(addNotifyCheck(
         "通知声音", notifySound_, "notifications/sound",
         &notifySound_));
+    notifySubs.append(addNotifyCheck(
+        "需要处理时任务栏闪动", notifyTaskbarFlash_,
+        "notifications/taskbarFlash", &notifyTaskbarFlash_));
     auto syncNotifySubs = [notifySubs](bool on) {
         for (auto *sub : notifySubs) sub->setEnabled(on);
     };
