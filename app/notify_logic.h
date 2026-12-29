@@ -36,8 +36,14 @@ struct SessionState {
     std::string status; // idle | starting | working | needsYou |
                         // error | stopped (unknown values pass through)
     bool unread = false;
+    // Daemon unread_since version (local path; 0 = unknown,
+    // e.g. delegate remote overview carries only the bool).
+    // Same version = same completion, however often overview
+    // churn replays it.
+    long long unreadSince = 0;
     bool operator==(const SessionState &o) const {
-        return status == o.status && unread == o.unread;
+        return status == o.status && unread == o.unread &&
+               unreadSince == o.unreadSince;
     }
 };
 
@@ -94,16 +100,20 @@ public:
         auto it = states_.find(key);
         const bool firstSight = it == states_.end();
         const SessionState prev = firstSight ? next : it->second;
-        // Handled: unread cleared (or already clear) while
-        // idle/stopped. Working->idle with unread=false is the
-        // completion transition itself, not handling, so it
-        // must not pre-arm the handled flag.
+        // Handled: unread actually clearing while idle/stopped.
+        // Idle+unread=false alone is NOT handling: overview
+        // churn (title/cwd/branch diff) re-observes that state
+        // repeatedly, and arming handled there let a later
+        // status flap re-fire the same completion after the
+        // cooldown (boss 2026-12-29, viewed then re-notified
+        // with no session update). Working->idle unread=false
+        // is the completion itself, also not handling.
         const bool idleLike = next.status == "idle" ||
                               next.status == "stopped";
         const bool prevIdleLike = prev.status == "idle" ||
                                   prev.status == "stopped";
-        if (idleLike && !next.unread &&
-            (firstSight || prevIdleLike ||
+        if (!firstSight && idleLike && !next.unread &&
+            ((prevIdleLike && prev.unread) ||
              prev.status == "needsYou" || prev.status == "error"))
             markHandled(session);
         // New output while idle after handling is a new
@@ -114,7 +124,10 @@ public:
             auto ep = notifiedEpisode_.find(
                 session + '\x1f' +
                 std::to_string(int(Kind::Completed)));
-            if (ep != notifiedEpisode_.end() && ep->second.handled)
+            if (ep != notifiedEpisode_.end() && ep->second.handled &&
+                (ep->second.host.empty() || ep->second.host == host) &&
+                !(next.unreadSince != 0 &&
+                  next.unreadSince == ep->second.unreadSince))
                 notifiedEpisode_.erase(ep);
         }
         // Busy ends an episode only if it was handled. An
@@ -126,6 +139,8 @@ public:
             for (auto ep = notifiedEpisode_.begin();
                  ep != notifiedEpisode_.end();) {
                 if (ep->second.handled &&
+                    (ep->second.host.empty() ||
+                     ep->second.host == host) &&
                     ep->first.rfind(session + '\x1f', 0) == 0)
                     ep = notifiedEpisode_.erase(ep);
                 else
@@ -149,6 +164,19 @@ public:
             if (suppressedKind) *suppressedKind = kind;
             return Kind::None;
         }
+        // Tombstone: same unread_since version already
+        // delivered once. Viewing + overview/status flap
+        // (unread false->true, working->idle) replays the
+        // same completion; it must never re-notify/re-flash.
+        // A genuine new completion carries a new version.
+        if (kind == Kind::Completed && next.unreadSince != 0) {
+            auto tomb = deliveredUnreadSince_.find(session);
+            if (tomb != deliveredUnreadSince_.end() &&
+                tomb->second == next.unreadSince) {
+                if (suppressedKind) *suppressedKind = kind;
+                return Kind::None;
+            }
+        }
         return kind;
     }
 
@@ -168,7 +196,7 @@ public:
             // cycle clears it and can notify normally.
             notifiedEpisode_[session + '\x1f' +
                              std::to_string(int(Kind::Completed))] =
-                Episode{"", true};
+                Episode{"", true, 0};
         }
     }
 
@@ -180,7 +208,7 @@ public:
         if (kind == Kind::None) return;
         notifiedEpisode_[session + '\x1f' +
                          std::to_string(int(kind))] =
-            Episode{host, false};
+            Episode{host, false, 0};
     }
 
     // Called only after global and per-kind notification settings
@@ -188,7 +216,8 @@ public:
     // update the state baseline without consuming cooldown.
     bool allowNotification(const std::string &host,
                            const std::string &session,
-                           Kind kind, long long nowMs) {
+                           Kind kind, long long nowMs,
+                           long long unreadSince = 0) {
         if (kind == Kind::None) return false;
         // Cooldown is keyed by session+kind only, not host:
         // session ids are globally unique, and the same
@@ -203,12 +232,20 @@ public:
         // unhandled (observe normally gates this; keep
         // allowNotification safe on its own too).
         if (notifiedEpisode_.count(key)) return false;
+        if (kind == Kind::Completed && unreadSince != 0) {
+            auto tomb = deliveredUnreadSince_.find(session);
+            if (tomb != deliveredUnreadSince_.end() &&
+                tomb->second == unreadSince)
+                return false;
+        }
         auto it = lastNotified_.find(key);
         if (it != lastNotified_.end() &&
             nowMs - it->second < kCooldownMs)
             return false;
         lastNotified_[key] = nowMs;
-        notifiedEpisode_[key] = Episode{host, false};
+        notifiedEpisode_[key] = Episode{host, false, unreadSince};
+        if (kind == Kind::Completed && unreadSince != 0)
+            deliveredUnreadSince_[session] = unreadSince;
         // Prune stale cooldown entries so the map stays
         // bounded now that retainOnly no longer erases them.
         for (auto e = lastNotified_.begin();
@@ -252,9 +289,14 @@ private:
     // identity-independent).
     std::map<std::string, long long> lastNotified_;
     struct Episode {
-        std::string host; // delivering identity (diagnostic)
+        std::string host; // delivering identity
         bool handled = false;
+        long long unreadSince = 0;
     };
+    // session -> unread_since version last delivered as
+    // Completed; never cleared (versions are monotonic
+    // timestamps, session ids are not reused).
+    std::map<std::string, long long> deliveredUnreadSince_;
     // session US kind -> episode; busy clears it only when
     // handled (viewed / unread cleared while idle).
     std::map<std::string, Episode> notifiedEpisode_;

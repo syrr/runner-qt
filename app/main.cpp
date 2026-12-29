@@ -390,6 +390,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             if (chat.session == ev["session"].toString()) {
                 chat.status = ev["status"].toString();
                 chat.unread = ev["unread"].toBool();
+                if (!chat.unread) chat.unreadSince = 0;
                 applyAskOverride(chat);
                 collectNotification(chat, pending);
             }
@@ -1249,7 +1250,8 @@ void MainWindow::collectNotification(const ChatInfo &chat,
     notify_logic::Kind suppressedKind = notify_logic::Kind::None;
     notify_logic::Kind kind = notifyTracker_.observe(
         canonical.toStdString(), chat.session.toStdString(),
-        {chat.status.toStdString(), chat.unread}, viewing,
+        {chat.status.toStdString(), chat.unread,
+         chat.unreadSince}, viewing,
         &suppressedKind);
     if (suppressedKind != notify_logic::Kind::None)
         create_log::write(QStringLiteral(
@@ -1279,10 +1281,10 @@ void MainWindow::collectNotification(const ChatInfo &chat,
                      "）";
         create_log::write(QStringLiteral(
             "notify deliver host=%1 session=%2 kind=%3 "
-            "status=%4 unread=%5")
+            "status=%4 unread=%5 unreadSince=%6")
             .arg(canonical, chat.session.left(8))
             .arg(int(kind)).arg(chat.status)
-            .arg(chat.unread ? 1 : 0));
+            .arg(chat.unread ? 1 : 0).arg(chat.unreadSince));
         out.append({kind, canonical, chat.session, title});
     } else if (enabled && kind != notify_logic::Kind::None) {
         create_log::write(QStringLiteral(
@@ -2173,6 +2175,7 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
         chat.runtime = info["runtime"].toString();
         chat.cwd = info["cwd"].toString();
         chat.unread = info["unread"].toBool();
+        chat.unreadSince = info["unreadSince"].toVariant().toLongLong();
         if (info["forkable"].isBool())
             chat.forkable = info["forkable"].toBool();
         QJsonObject checkout = info["checkout"].toObject();

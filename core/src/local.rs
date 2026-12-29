@@ -292,14 +292,15 @@ impl<'a> Binary<'a> {
 
 /// Map daemon AgentStatus JSON to the Qt status vocabulary
 /// (needsYou / working / starting / idle / stopped / error).
-pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool) {
+pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool, i64) {
     let Some(agent) = agent else {
         return match entry_status {
-            "stopped" | "crashed" => ("stopped".into(), false),
-            _ => ("idle".into(), false),
+            "stopped" | "crashed" => ("stopped".into(), false, 0),
+            _ => ("idle".into(), false, 0),
         };
     };
-    let unread = agent["unread_since"].is_number();
+    let unread_since = agent["unread_since"].as_i64().unwrap_or(0);
+    let unread = unread_since != 0;
     let lifecycle = agent["lifecycle"].as_str().unwrap_or("");
     let status = match lifecycle {
         "stopped" => "stopped",
@@ -317,7 +318,7 @@ pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool) {
             }
         }
     };
-    (status.into(), unread)
+    (status.into(), unread, unread_since)
 }
 
 fn entry_title(entry: &Value, fallback: &str) -> String {
@@ -372,7 +373,7 @@ pub fn synthesize_overview(
             let runtime = entry["agent_runtime"].as_str().unwrap_or("");
             let kind = if runtime == "shell" { "shell" } else { "chat" };
             let title = entry_title(entry, id);
-            let (status, unread) = map_status(
+            let (status, unread, unread_since) = map_status(
                 statuses.get(id),
                 entry["status"].as_str().unwrap_or(""),
             );
@@ -383,6 +384,7 @@ pub fn synthesize_overview(
                 "runtime": runtime,
                 "cwd": entry["cwd"],
                 "unread": unread,
+                "unreadSince": unread_since,
                 "resumable": entry["resumable"],
                 "forkable": entry["forkable"],
             }));
@@ -423,7 +425,7 @@ pub fn synthesize_overview(
                     let title = row["live_title"].as_str()
                         .filter(|t| !t.is_empty())
                         .unwrap_or(if handle.is_empty() { id } else { handle });
-                    let (status, unread) = map_status(
+                    let (status, unread, unread_since) = map_status(
                         statuses.get(id),
                         row["status"].as_str().unwrap_or(""),
                     );
@@ -434,6 +436,7 @@ pub fn synthesize_overview(
                         "runtime": runtime,
                         "cwd": row["cwd"],
                         "unread": unread,
+                "unreadSince": unread_since,
                     }));
                 }
             }
@@ -927,6 +930,11 @@ impl Session {
     fn delegate_nodes_part_done(&mut self, bit: u8) {
         self.delegate_nodes_wait &= !bit;
         if self.delegate_nodes_wait == 0 {
+            if self.local_enabled {
+                if let Some(self_id) = self.delegate_self_id() {
+                    self.followed.remove(&self_id);
+                }
+            }
             if let Some(computers) = &self.delegate_computers {
                 let status = self.delegate_status.clone()
                     .unwrap_or_else(|| json!({}));
@@ -937,8 +945,30 @@ impl Session {
         }
     }
 
+    fn delegate_self_id(&self) -> Option<String> {
+        self.delegate_computers.as_ref()
+            .and_then(|c| c.as_array())
+            .and_then(|list| list.iter().find(|h| {
+                h["self"].as_bool() == Some(true)
+            }))
+            .and_then(|h| h["id"].as_str().map(str::to_string))
+            .or_else(|| self.delegate_status.as_ref()
+                .and_then(|st| st["fingerprint"].as_str()
+                    .or_else(|| st["host_id"].as_str()))
+                .map(str::to_string))
+    }
+
     /// connect: follow for overview pushes + one overview fetch.
     fn delegate_connect(&mut self, host: &str) {
+        // Self while 本机 is on is the local node, never a
+        // second delegate overview/notification source. A
+        // follow started before self was known (or while
+        // 本机 was off) is pruned when computers land.
+        if self.local_enabled
+            && self.delegate_self_id().as_deref() == Some(host) {
+            self.followed.remove(host);
+            return;
+        }
         // Qt sends connect on every nodes refresh; follow once
         // per connection (pushes keep the overview fresh).
         if !self.followed.insert(host.to_string()) {
@@ -2633,18 +2663,18 @@ mod tests {
 
     #[test]
     fn status_mapping() {
-        let (s, u) = map_status(Some(&json!({
+        let (s, u, since) = map_status(Some(&json!({
             "lifecycle":"running","unread_since":123,
             "observation":{"activity":"working","interactions":[]}})), "running");
-        assert_eq!((s.as_str(), u), ("working", true));
-        let (s, _) = map_status(Some(&json!({
+        assert_eq!((s.as_str(), u, since), ("working", true, 123));
+        let (s, _, _) = map_status(Some(&json!({
             "lifecycle":"running",
             "observation":{"activity":"idle",
                 "interactions":[{"id":"1","reason":"approval"}]}})), "running");
         assert_eq!(s, "needsYou");
-        let (s, _) = map_status(Some(&json!({"lifecycle":"stopped"})), "running");
+        let (s, _, _) = map_status(Some(&json!({"lifecycle":"stopped"})), "running");
         assert_eq!(s, "stopped");
-        let (s, u) = map_status(None, "crashed");
+        let (s, u, _) = map_status(None, "crashed");
         assert_eq!((s.as_str(), u), ("stopped", false));
     }
 

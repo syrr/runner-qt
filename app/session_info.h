@@ -99,6 +99,7 @@ struct ChatInfo {
     bool archived = false;
     bool forkable = true; // host-reported when known (local)
     bool unread = false;
+    qint64 unreadSince = 0; // daemon unread_since (local)
     bool isShell() const { return kind == "shell"; }
     bool isMissionMember() const { return !missionId.isEmpty(); }
     bool operator==(const ChatInfo &o) const {
@@ -111,7 +112,8 @@ struct ChatInfo {
                missionId == o.missionId &&
                missionTitle == o.missionTitle && handle == o.handle &&
                lead == o.lead && archived == o.archived &&
-               forkable == o.forkable && unread == o.unread;
+               forkable == o.forkable && unread == o.unread &&
+               unreadSince == o.unreadSince;
     }
     bool operator!=(const ChatInfo &o) const { return !(*this == o); }
 };

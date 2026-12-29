@@ -17,8 +17,9 @@ static int failures = 0;
         }                                                               \
     } while (0)
 
-static SessionState st(const char *status, bool unread = false) {
-    return {status, unread};
+static SessionState st(const char *status, bool unread = false,
+                       long long unreadSince = 0) {
+    return {status, unread, unreadSince};
 }
 
 int main() {
@@ -171,6 +172,61 @@ int main() {
     CHECK(viewed.observe("h", "s", st("idle")) == Kind::None);
     CHECK(viewed.observe("h", "s", st("idle", true)) ==
           Kind::Completed);
+
+    // Boss 2026-12-29: viewed the flashing session, minutes
+    // later same toast+flash with no session update.
+    // (a) Idle+unread=false overview churn must not arm
+    // handled; a working/idle flap then stays latched.
+    Tracker churn;
+    CHECK(churn.observe("local", "s", st("working")) == Kind::None);
+    CHECK(churn.observe("local", "s", st("idle")) ==
+          Kind::Completed);
+    CHECK(churn.allowNotification("local", "s", Kind::Completed,
+                                  1000));
+    for (int i = 0; i < 5; ++i)
+        CHECK(churn.observe("local", "s", st("idle")) == Kind::None);
+    CHECK(churn.observe("local", "s", st("working")) == Kind::None);
+    CHECK(churn.observe("local", "s", st("idle", true)) ==
+          Kind::None);
+    CHECK(!churn.allowNotification("local", "s", Kind::Completed,
+                                   400000));
+    // (b) Same unread_since version never re-delivers, even
+    // after viewing + unread/busy flap past the cooldown.
+    Tracker ver;
+    CHECK(ver.observe("local", "s", st("working")) == Kind::None);
+    CHECK(ver.observe("local", "s", st("idle", true, 111)) ==
+          Kind::Completed);
+    CHECK(ver.allowNotification("local", "s", Kind::Completed,
+                                1000, 111));
+    ver.markHandled("s"); // taskbar click, viewed
+    CHECK(ver.observe("local", "s", st("idle")) == Kind::None);
+    CHECK(ver.observe("local", "s", st("idle", true, 111)) ==
+          Kind::None);
+    CHECK(ver.observe("local", "s", st("working")) == Kind::None);
+    CHECK(ver.observe("local", "s", st("idle", true, 111)) ==
+          Kind::None);
+    CHECK(!ver.allowNotification("local", "s", Kind::Completed,
+                                 400000, 111));
+    // Genuine new completion: new unread_since version fires.
+    CHECK(ver.observe("local", "s", st("idle")) == Kind::None);
+    CHECK(ver.observe("local", "s", st("working")) == Kind::None);
+    CHECK(ver.observe("local", "s", st("idle", true, 222)) ==
+          Kind::Completed);
+    CHECK(ver.allowNotification("local", "s", Kind::Completed,
+                                500000, 222));
+    // (c) Busy flap under the duplicate identity does not
+    // clear a handled episode delivered as local.
+    Tracker ident;
+    CHECK(ident.observe("local", "s", st("working")) == Kind::None);
+    CHECK(ident.observe("local", "s", st("idle", true)) ==
+          Kind::Completed);
+    CHECK(ident.allowNotification("local", "s", Kind::Completed,
+                                  1000));
+    ident.markHandled("s");
+    CHECK(ident.observe("HP", "s", st("working")) == Kind::None);
+    CHECK(ident.observe("HP", "s", st("idle", true)) == Kind::None);
+    CHECK(!ident.allowNotification("HP", "s", Kind::Completed,
+                                   400000));
 
     // Taskbar flash: all enabled notification types get native attention
     // when the window is not already in front of the user.
