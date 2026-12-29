@@ -831,7 +831,27 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
     QAction *header = menu.addAction(
         "在 " + hostNames_.value(host) + " 新建");
     header->setEnabled(false);
-    auto addItem = [this, &menu, host](
+    // Custom-shortcut hint (boss 2026-12-29): the binding
+    // creates on the current tab's node, so only hint it on
+    // that node's popup (no tab = 本机).
+    QString currentHost = "local";
+    if (SessionPane *pane = focusedPane())
+        currentHost = canonicalHostId(pane->host, pane->session);
+    auto hintFor = [this, host, currentHost](
+                       const QString &type,
+                       const QString &payload) -> QString {
+        if (host != currentHost) return QString();
+        QString id;
+        if (type == "terminal" && payload == "cmd")
+            id = "newCmdTerminal";
+        else if (type == "terminal" && payload.isEmpty())
+            id = "newShellTerminal";
+        else if (type == "agent" && payload == "pi")
+            id = "newAgent";
+        QString seq = customShortcuts_.value(id);
+        return seq.isEmpty() ? QString() : "\t" + seq;
+    };
+    auto addItem = [this, &menu, host, hintFor](
                        const QString &text, const char *icon,
                        const QString &type,
                        const QString &payload) {
@@ -842,7 +862,8 @@ void MainWindow::showNewPopup(const QString &host, const QPoint &rowGlobalTop) {
         addDeferredAction(
             menu,
             QIcon(tintedPixmap(icon, uitheme::amber())),
-            text, [this, host, text, type, payload] {
+            text + hintFor(type, payload),
+            [this, host, text, type, payload] {
                 create_log::write(QStringLiteral(
                     "new popup chosen host=%1 item=%2")
                                       .arg(host, text));

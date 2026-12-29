@@ -122,6 +122,14 @@ int main() {
         CHECK(countOf("settings_table::fitToContent(") == 4);
         CHECK(code.find("setMinimumHeight(150)") == std::string::npos);
         CHECK(code.find("setMinimumHeight(180)") == std::string::npos);
+        // Context-menu shortcut hints (boss 2026-12-29):
+        // tab-separated right-aligned hints, no parenthesised
+        // form; stop/resume hint only on the focused chat.
+        CHECK(code.find("停止会话…\\tCtrl+Shift+X") != std::string::npos);
+        CHECK(code.find("恢复会话\\tCtrl+Shift+R") != std::string::npos);
+        CHECK(code.find("关闭标签\\tAlt+F") != std::string::npos);
+        CHECK(code.find("(Alt+F)") == std::string::npos);
+        CHECK(code.find("(Ctrl+Shift+Z)") == std::string::npos);
     }
 #endif
     if (failures == 0)

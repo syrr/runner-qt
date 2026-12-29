@@ -757,22 +757,22 @@ void MainWindow::onTabContextMenu(int index, const QPoint &global) {
         menu.addSeparator();
     }
     if (index == tabs_->currentIndex()) {
-        addDeferredAction(menu, "向右分屏…",
+        addDeferredAction(menu, "向右分屏…\tCtrl+Shift+\\",
                        [this] { splitCurrentWithChooser(Qt::Horizontal); });
-        addDeferredAction(menu, "向下分屏…",
+        addDeferredAction(menu, "向下分屏…\tCtrl+Shift+-",
                        [this] { splitCurrentWithChooser(Qt::Vertical); });
     }
     if (tab->panes.size() == 2)
         addDeferredAction(menu, "取消分屏（保留聚焦分屏）",
                        [this, index] { unsplitTab(index); });
     menu.addSeparator();
-    addDeferredAction(menu, "关闭标签 (Alt+F)",
+    addDeferredAction(menu, "关闭标签\tAlt+F",
                    [this, index] { closeTab(index); });
     if (tabPages_.size() > 1)
         addDeferredAction(menu, "关闭其他标签",
                           [this, index] { closeOtherTabs(index); });
     if (!closedTabs_.empty())
-        addDeferredAction(menu, "恢复最近关闭的标签 (Ctrl+Shift+Z)",
+        addDeferredAction(menu, "恢复最近关闭的标签\tCtrl+Shift+Z",
                           [this] { restoreClosedTab(); });
     execMenu(menu, global);
 }

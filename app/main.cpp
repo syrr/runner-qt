@@ -4006,8 +4006,18 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                        });
         menu.addSeparator();
     }
+    // Shortcut hints (boss 2026-12-29): tab-separated, Qt
+    // renders them right-aligned like the terminal menu.
+    // Ctrl+Shift+X/R act on the FOCUSED session only, so the
+    // hint shows only when this chat is the focused pane --
+    // a picker/background-tab row must not promise it.
+    const bool focusedChat =
+        paneFor(chat.host, chat.session) != nullptr &&
+        paneFor(chat.host, chat.session) == focusedPane();
     if (actions.resume)
-        addDeferredAction(menu, runnerIcon("play.svg"), "恢复会话",
+        addDeferredAction(menu, runnerIcon("play.svg"),
+                       focusedChat ? "恢复会话\tCtrl+Shift+R"
+                                   : "恢复会话",
                        [this, chat] {
             closePicker(false);
             resumeSession(chat);
@@ -4025,7 +4035,10 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
                            restartSession(chat);
                        });
     if (actions.stop)
-        addDeferredAction(menu, "停止会话…", [this, chat] {
+        addDeferredAction(menu,
+                       focusedChat ? "停止会话…\tCtrl+Shift+X"
+                                   : "停止会话…",
+                       [this, chat] {
             closePicker(false);
             stopSession(chat);
         });
