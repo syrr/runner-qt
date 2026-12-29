@@ -34,6 +34,18 @@ int main(int argc, char **argv) {
     CHECK(!xml.contains("appLogoOverride"));
     // #2: add_Activated is vtable slot 11, not 6 (get_Content).
     CHECK(win_toast::kSlotAddActivated == 11);
+    // IToastNotification2: put_Tag 6, put_Group 8.
+    CHECK(win_toast::kSlotPutTag == 6);
+    CHECK(win_toast::kSlotPutGroup == 8);
+    // Replacement tag: single key verbatim, multi hashed and
+    // order-independent, distinct sets distinct tags.
+    CHECK(win_toast::toastTag({}).isEmpty());
+    CHECK(win_toast::toastTag({"sess1.1"}) == "sess1.1");
+    QString multi = win_toast::toastTag({"sess1.1", "sess2.2"});
+    CHECK(multi.size() == 32);
+    CHECK(multi == win_toast::toastTag({"sess2.2", "sess1.1"}));
+    CHECK(multi != win_toast::toastTag({"sess1.1", "sess2.1"}));
+    CHECK(multi != win_toast::toastTag({"sess1.1"}));
 #ifndef Q_OS_WIN
     CHECK(!win_toast::ensureIdentity());
     CHECK(!win_toast::show("t", "b", "", true, nullptr));

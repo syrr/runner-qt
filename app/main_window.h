@@ -1128,7 +1128,8 @@ private:
     QString toastIdentityError_;
     QString lastToastError_;
     bool showWinToast(const QString &title, const QString &body,
-                      const QString &host, const QString &session);
+                      const QString &host, const QString &session,
+                      const QString &tag = QString());
 
     void sendTestNotification();
     // Windows taskbar attention (FlashWindowEx, bounded

@@ -1,6 +1,7 @@
 #include "win_toast.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QFile>
@@ -62,6 +63,18 @@ QString win_toast::toastXml(const QString &title, const QString &body,
     return xml;
 }
 
+QString win_toast::toastTag(const QStringList &keys) {
+    if (keys.isEmpty()) return QString();
+    if (keys.size() == 1) return keys.first().left(64);
+    QStringList sorted = keys;
+    sorted.sort();
+    return QString::fromLatin1(
+        QCryptographicHash::hash(sorted.join(QChar(0x1f)).toUtf8(),
+                                 QCryptographicHash::Sha256)
+            .toHex()
+            .left(32));
+}
+
 #ifndef Q_OS_WIN
 bool win_toast::ensureIdentity(QString *) {
     setError("ensureIdentity(not-windows)", 0x80004001L);
@@ -70,7 +83,7 @@ bool win_toast::ensureIdentity(QString *) {
 void win_toast::setProcessAumid() {}
 bool win_toast::identityInstalled(QString *) { return false; }
 bool win_toast::show(const QString &, const QString &, const QString &,
-                     bool, std::function<void()>) {
+                     bool, std::function<void()>, const QString &) {
     setError("show(not-windows)", 0x80004001L);
     return false;
 }
@@ -146,6 +159,8 @@ const GUID IID_IToastNotificationManagerStatics = {0x50AC103F, 0xD235, 0x4598,
     {0xBB, 0xEF, 0x98, 0xFE, 0x4D, 0x1A, 0x3A, 0xD4}};
 const GUID IID_IToastNotification = {0x997E2675, 0x059E, 0x4E60,
     {0x8B, 0x06, 0x17, 0x60, 0x91, 0x7C, 0x8B, 0x80}};
+const GUID IID_IToastNotification2 = {0x9DFB9FD1, 0x143A, 0x490E,
+    {0x90, 0xBF, 0xB9, 0xFB, 0xA7, 0x13, 0x2D, 0xE7}};
 // IInspectable occupies slots 0..5; interface methods follow in
 // MIDL declaration order:
 //   IXmlDocumentIO::LoadXml @6
@@ -387,7 +402,8 @@ bool win_toast::ensureIdentity(QString *pathOut) {
 
 bool win_toast::show(const QString &title, const QString &body,
                      const QString &launch, bool sound,
-                     std::function<void()> onActivated) {
+                     std::function<void()> onActivated,
+                     const QString &tag) {
     // GUI thread is STA (Qt/OleInitialize); S_FALSE = already
     // initialized in this apartment, which is fine.
     HRESULT initHr = RoInitialize(0 /* RO_INIT_SINGLETHREADED */);
@@ -461,6 +477,27 @@ bool win_toast::show(const QString &title, const QString &body,
             } else {
                 ActivatedHandler::release(handler);
             }
+        }
+    }
+
+    // Replacement identity: same tag+group replaces the
+    // previous toast in Action Center instead of stacking.
+    // Best effort -- a toast without it still shows.
+    if (!tag.isEmpty()) {
+        ComPtr toast2;
+        if (SUCCEEDED(queryInterface(toast.get(),
+                                     IID_IToastNotification2,
+                                     toast2.put()))) {
+            using Fn = HRESULT(WINAPI *)(void *, void *);
+            HString tagStr(tag.left(64));
+            if (tagStr.h)
+                reinterpret_cast<Fn>(vtable(toast2.get())[kSlotPutTag])(
+                    toast2.get(), tagStr.h);
+            HString groupStr(QStringLiteral("runnerqt"));
+            if (groupStr.h)
+                reinterpret_cast<Fn>(
+                    vtable(toast2.get())[kSlotPutGroup])(toast2.get(),
+                                                         groupStr.h);
         }
     }
 

@@ -21,6 +21,7 @@
 // Every step reports its HRESULT; any failure returns false and the
 // caller falls back to the tray balloon.
 #include <QString>
+#include <QStringList>
 #include <functional>
 
 namespace win_toast {
@@ -33,6 +34,13 @@ inline const char *appUserModelId() { return "syrr.RunnerQt2"; }
 // add_Activated 11 (#2: slot 6 was get_Content, so the click
 // handler was passed as an out parameter and never subscribed).
 inline constexpr int kSlotAddActivated = 11;
+
+// IToastNotification2 vtable slots (IInspectable 0..5, then
+// MIDL order: put_Tag 6, get_Tag 7, put_Group 8, get_Group 9,
+// put_SuppressPopup 10, get_SuppressPopup 11). Verified against
+// microsoft/windows-rs generated bindings.
+inline constexpr int kSlotPutTag = 6;
+inline constexpr int kSlotPutGroup = 8;
 
 // Create/repair the Start Menu shortcut + set the process AUMID.
 // Idempotent; safe to call on every startup. Returns true when the
@@ -55,13 +63,24 @@ bool identityInstalled(QString *shortcutPath = nullptr);
 // (shortcut identity vs XML vs notifier vs Show).
 QString lastError();
 
+// Replacement tag for one toast from its session+kind keys:
+// a single key is used verbatim, several are hashed (sorted,
+// so order does not matter) to stay within the 64-char tag
+// limit. Same tag+group replaces the previous toast in Action
+// Center instead of stacking a duplicate (boss 2026-12-29).
+QString toastTag(const QStringList &keys);
+
 // Show one toast. `launch` is carried in the toast XML launch
 // attribute ("host<US>session") for diagnostics; the click itself
 // is delivered through onActivated (in-process Activated event).
-// `sound=false` adds <audio silent="true"/>. Returns false on any
+// `sound=false` adds <audio silent="true"/>. `tag` (see
+// toastTag) makes a repeat notification for the same
+// session+kind replace the earlier one in Action Center;
+// empty = no replacement identity. Returns false on any
 // WinRT failure (caller falls back to tray balloon).
 bool show(const QString &title, const QString &body, const QString &launch,
-          bool sound, std::function<void()> onActivated);
+          bool sound, std::function<void()> onActivated,
+          const QString &tag = QString());
 
 // XML for one toast (pure; unit-tested on every platform).
 // No appLogoOverride image (boss 2026-12-25: large icon in the

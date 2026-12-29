@@ -1087,7 +1087,8 @@ void MainWindow::handleLaunchPayloadImpl(const QString &payload) {
 }
 
 bool MainWindow::showWinToast(const QString &title, const QString &body,
-                  const QString &host, const QString &session) {
+                  const QString &host, const QString &session,
+                  const QString &tag) {
     if (!toastIdentityEnsured_) {
         toastIdentityEnsured_ = true;
         if (!win_toast::ensureIdentity())
@@ -1102,7 +1103,8 @@ bool MainWindow::showWinToast(const QString &title, const QString &body,
                     openNotifiedSession(host, session);
                 },
                 Qt::QueuedConnection);
-        });
+        },
+        tag);
     if (!ok) {
         lastToastError_ = win_toast::lastError();
         if (!toastIdentityError_.isEmpty())
@@ -1150,7 +1152,7 @@ void MainWindow::sendTestNotification() {
     notifyHost_.clear();
     notifySession_.clear();
     if (showWinToast("Runner 测试通知", "通知可用。点击通知将打开 RunnerQt。",
-                     QString(), QString()))
+                     QString(), QString(), QStringLiteral("test")))
         return;
     // Discriminator: stage + HRESULT in one short line the
     // boss can report verbatim (also in create.log).
@@ -1343,8 +1345,13 @@ void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
                 lines.append(QString("…等 %1 个会话").arg(items.size()));
             body = lines.join('\n');
         }
+        QStringList tagKeys;
+        for (const auto &item : items)
+            tagKeys.append(item.session + QLatin1Char('.') +
+                           QString::number(int(item.kind)));
         if (showWinToast(title, body, items.first().host,
-                         items.first().session))
+                         items.first().session,
+                         win_toast::toastTag(tagKeys)))
             return;
     }
     // No tray icon (boss ruling): WinRT is the only system
