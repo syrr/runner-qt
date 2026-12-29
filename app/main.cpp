@@ -1121,15 +1121,21 @@ void MainWindow::flashTaskbarForAttention() {
 #ifdef Q_OS_WIN
     HWND hwnd = reinterpret_cast<HWND>(winId());
     if (!hwnd || !IsWindow(hwnd)) return;
-    // Bounded flash matching Windows' ForegroundFlashCount
-    // default (7), after which the taskbar button stays
-    // highlighted until clicked. FLASHW_TIMERNOFG here flashed
-    // continuously until foreground (boss 2026-12-28), which
-    // bypasses the system setting and never settles.
-    // Activation also sends FLASHW_STOP explicitly
-    // (changeEvent), clearing the highlight on return.
-    FLASHWINFO flash{sizeof(flash), hwnd, FLASHW_ALL,
-                     notify_logic::kTaskbarFlashCount, 0};
+    // Follow the user's ForegroundFlashCount system setting
+    // (SPI_GETFOREGROUNDFLASHCOUNT; default 7), after which the
+    // taskbar button stays highlighted until clicked. A setting
+    // of 0 means flash until foreground, which only users who
+    // chose it get (FLASHW_TIMERNOFG). Read per flash so a
+    // settings change applies without restart; fall back to the
+    // Windows default when the query fails. Activation also
+    // sends FLASHW_STOP explicitly (changeEvent), clearing the
+    // highlight on return.
+    DWORD count = notify_logic::kTaskbarFlashCount;
+    SystemParametersInfoW(SPI_GETFOREGROUNDFLASHCOUNT, 0, &count, 0);
+    FLASHWINFO flash{sizeof(flash), hwnd,
+                     count == 0 ? (FLASHW_ALL | FLASHW_TIMERNOFG)
+                                : FLASHW_ALL,
+                     count, 0};
     FlashWindowEx(&flash);
 #endif
 }

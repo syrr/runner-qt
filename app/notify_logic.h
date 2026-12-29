@@ -61,8 +61,9 @@ inline Kind classify(const SessionState &prev, const SessionState &next) {
 // tab is visible), while minimized/background/hidden windows get a
 // limited OS taskbar flash. Windows' own foreground-attention default
 // (ForegroundFlashCount) is 7 flashes, then the button stays
-// highlighted; FLASHW_TIMERNOFG would flash forever until foreground,
-// bypassing that system behaviour, so we flash a bounded count instead.
+// highlighted. The caller reads the user's actual setting via
+// SPI_GETFOREGROUNDFLASHCOUNT; this constant is only the fallback
+// when that query fails.
 inline constexpr unsigned kTaskbarFlashCount = 7;
 inline bool shouldFlashTaskbar(Kind kind, bool enabled,
                                bool windowVisible,
