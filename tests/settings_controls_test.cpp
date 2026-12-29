@@ -14,6 +14,11 @@
 #include <QStyleOptionComboBox>
 #include <QStyleOptionSpinBox>
 #include <QPixmap>
+#include <QHeaderView>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QTableWidget>
+#include <QVBoxLayout>
 #include <QColor>
 #include <QtPlugin>
 #if defined(RQ_HAVE_OFFSCREEN_PLUGIN) && defined(_WIN32)
@@ -22,6 +27,7 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #include <cstdio>
 #include "light_style.h"
 #include "settings_logic.h"
+#include "settings_table.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                     \
@@ -111,6 +117,47 @@ int main(int argc, char **argv) {
     QColor edge = shot.toImage().pixelColor(cur->width() - 1,
                                             cur->height() / 2);
     CHECK(edge == QColor("#c6c9d1"));
+    // Settings tables never scroll themselves (boss
+    // 2026-12-29: 设置/智能体 double vertical scrollbar): the
+    // table fits header + all rows, only the outer page
+    // frame scrolls, and height tracks row insert/remove.
+    {
+        auto *page = new QWidget; // scroll area owns it
+        auto *pageLayout = new QVBoxLayout(page);
+        auto *table = new QTableWidget(0, 2, page);
+        table->setHorizontalHeaderLabels({"a", "b"});
+        table->verticalHeader()->hide();
+        table->verticalHeader()->setDefaultSectionSize(28);
+        settings_table::fitToContent(table, 150);
+        pageLayout->addWidget(table);
+        pageLayout->addStretch(1);
+        QScrollArea scroll;
+        scroll.setWidgetResizable(true);
+        scroll.setFrameShape(QFrame::NoFrame);
+        scroll.setHorizontalScrollBarPolicy(
+            Qt::ScrollBarAlwaysOff);
+        scroll.setWidget(page);
+        scroll.resize(520, 300);
+        for (int r = 0; r < 12; ++r) table->insertRow(r);
+        scroll.show();
+        QApplication::processEvents();
+        CHECK(table->verticalScrollBarPolicy() ==
+              Qt::ScrollBarAlwaysOff);
+        CHECK(table->horizontalScrollBarPolicy() ==
+              Qt::ScrollBarAlwaysOff);
+        CHECK(!table->verticalScrollBar()->isVisible());
+        CHECK(table->height() ==
+              settings_table::contentHeight(table));
+        CHECK(table->height() > 300);
+        CHECK(scroll.verticalScrollBar()->maximum() > 0);
+        int tall = table->height();
+        table->insertRow(12);
+        CHECK(table->height() == tall + 28);
+        table->removeRow(12);
+        CHECK(table->height() == tall);
+        while (table->rowCount() > 1) table->removeRow(0);
+        CHECK(table->height() == 150); // min height floor
+    }
     std::printf("height=%d buttonW=%d\n", cur->height(), arrow.width());
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
     return failures ? 1 : 0;

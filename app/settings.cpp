@@ -1,5 +1,6 @@
 // MainWindow settings surface (split from main.cpp v0.23.31).
 #include "main_window.h"
+#include "settings_table.h"
 
 void MainWindow::applyTerminalSettings() {
     for (auto *tab : tabPages_)
@@ -140,13 +141,15 @@ void MainWindow::openSettings(int page) {
         crudHead->setContentsMargins(0, 14, 0, 2);
         v->addWidget(crudHead);
         auto *table = new QTableWidget(0, headers.size(), page);
-        table->setMinimumHeight(150);
         table->setHorizontalHeaderLabels(headers);
         table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         table->verticalHeader()->hide();
         table->verticalHeader()->setDefaultSectionSize(28);
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
-        v->addWidget(table, 1);
+        // No inner scrollbar: height fits content, the page
+        // frame scrolls (boss 2026-12-29 double scrollbar).
+        settings_table::fitToContent(table, 150);
+        v->addWidget(table);
         auto *row = new QHBoxLayout;
         auto *add = new QPushButton("添加", page);
         auto *del = new QPushButton("删除选中", page);
@@ -474,7 +477,7 @@ void MainWindow::openSettings(int page) {
     testRow->addStretch();
     nLayout->addLayout(testRow);
     nLayout->addStretch();
-    pages->insertWidget(settings_logic::kNotifyPage, notifyPage);
+    makeScrollPage(notifyPage, settings_logic::kNotifyPage);
     // 账户页节点部分：本机开关 + 委托节点表（状态/线路）。
     // Remote access is delegated to the local official
     // runnerd; qt holds no account credential of its own.
@@ -499,6 +502,7 @@ void MainWindow::openSettings(int page) {
     directTable->verticalHeader()->hide();
     directTable->verticalHeader()->setDefaultSectionSize(28);
     directTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    settings_table::fitToContent(directTable, 150);
     directTable_ = directTable;
     // Same node set and order as the Add Session picker
     // (orderedHosts: 本机 -> 在线已配对 -> 在线未配对 ->
@@ -531,7 +535,7 @@ void MainWindow::openSettings(int page) {
     };
     rebuildDirectTable_ = rebuildRows;
     rebuildRows();
-    dLayout->addWidget(directTable, 1);
+    dLayout->addWidget(directTable);
     auto *unpairRow = new QHBoxLayout;
     auto *pairBtn = new QPushButton("配对选中节点", directPage);
     pairBtn->setEnabled(false);
@@ -594,11 +598,11 @@ void MainWindow::openSettings(int page) {
             2, QHeaderView::Stretch);
         detected->horizontalHeader()->setSectionResizeMode(
             3, QHeaderView::ResizeToContents);
-        detected->setMinimumHeight(180);
         detected->verticalHeader()->hide();
         detected->verticalHeader()->setDefaultSectionSize(28);
         detected->setEditTriggers(QAbstractItemView::NoEditTriggers);
         detected->setSelectionMode(QAbstractItemView::NoSelection);
+        settings_table::fitToContent(detected, 180);
         // Shared ownership: the refresh std::function must
         // outlive this block (checkbox/refresh-button slots
         // call it long after Settings construction returns).
@@ -787,7 +791,7 @@ void MainWindow::openSettings(int page) {
     accLayout->addWidget(accountLabel);
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);
-    pages->insertWidget(settings_logic::kAccountPage, account);
+    makeScrollPage(account, settings_logic::kAccountPage);
     // 关于 (version + update + 诊断; shortcuts own page)
     auto *about = new QWidget(pages);
     auto *aboutLayout = new QVBoxLayout(about);
@@ -1026,10 +1030,11 @@ void MainWindow::openSettings(int page) {
         shortcutTable->setItem(
             r, 1, new QTableWidgetItem(shortcuts[r].second));
     }
-    scLayout->addWidget(shortcutTable, 1);
-    pages->insertWidget(settings_logic::kShortcutsPage,
-                        shortcutsPage);
-    pages->insertWidget(settings_logic::kAboutPage, about);
+    settings_table::fitToContent(shortcutTable);
+    scLayout->addWidget(shortcutTable);
+    scLayout->addStretch(1);
+    makeScrollPage(shortcutsPage, settings_logic::kShortcutsPage);
+    makeScrollPage(about, settings_logic::kAboutPage);
 
     int startPage = settings_logic::resolvePage(page);
     navGroup->button(startPage)->setChecked(true);

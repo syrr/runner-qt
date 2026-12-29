@@ -77,7 +77,7 @@ int main() {
         CHECK(code.find("agentsLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("accLayout->addWidget(directPage, 1)") != std::string::npos);
         CHECK(code.find("nLayout->addStretch()") != std::string::npos);
-        CHECK(code.find("scLayout->addWidget(shortcutTable, 1)") != std::string::npos);
+        CHECK(code.find("scLayout->addStretch(1)") != std::string::npos);
         CHECK(code.find("aboutLayout->addStretch(1)") != std::string::npos);
         // Section spacing hierarchy: group titles carry top air.
         CHECK(code.find("first ? 2 : 18") != std::string::npos);
@@ -105,6 +105,23 @@ int main() {
         // width; no stale 240px input remains (2026-12-28).
         CHECK(code.find("setFixedWidth(240)") == std::string::npos);
         CHECK(code.find("settings_logic::kInputWidth") != std::string::npos);
+        // Double-scrollbar audit (boss 2026-12-29): every
+        // settings page scrolls at the outer frame only, and
+        // every settings table fits its content instead of
+        // scrolling itself. 7 pages, 4 tables (crud shared by
+        // agent/terminal, node, detected, shortcuts).
+        auto countOf = [&code](const char *needle) {
+            int n = 0;
+            for (size_t pos = 0;
+                 (pos = code.find(needle, pos)) != std::string::npos;
+                 ++pos)
+                ++n;
+            return n;
+        };
+        CHECK(countOf("makeScrollPage(") == 7); // one per page
+        CHECK(countOf("settings_table::fitToContent(") == 4);
+        CHECK(code.find("setMinimumHeight(150)") == std::string::npos);
+        CHECK(code.find("setMinimumHeight(180)") == std::string::npos);
     }
 #endif
     if (failures == 0)
