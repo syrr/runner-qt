@@ -57,7 +57,7 @@ pub(crate) fn remote_message(cmd: &Value) -> Option<(Value, &'static str)> {
     let session = cmd["session"].as_str().unwrap_or("");
     let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
     let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
-    Some(match cmd["cmd"].as_str().unwrap_or("") {
+    let (mut msg, tag) = match cmd["cmd"].as_str().unwrap_or("") {
         "createChat" => {
             // StartChat requires a runtime.
             let mut msg = json!({"type":"startChat","cols":cols,"rows":rows});
@@ -108,7 +108,15 @@ pub(crate) fn remote_message(cmd: &Value) -> Option<(Value, &'static str)> {
             "session":session}), "stop"),
         "markViewed" => (json!({"type":"markViewed","session":session}), ""),
         _ => return None,
-    })
+    };
+    // Every ActionRequest variant requires `id` (no serde
+    // default): without it the local daemon cannot decode
+    // the remote_request Call at all and replies
+    // PROTOCOL_MISMATCH (boss Ctrl+Shift+X on a remote
+    // session, 2026-12-29). 0 is a placeholder -- the daemon
+    // rewrites it via set_id before forwarding to the host.
+    msg["id"] = json!(0);
+    Some((msg, tag))
 }
 
 
@@ -344,8 +352,8 @@ mod remote_message_tests {
             "cmd":"createChat","host":"fp","project":"p1",
             "cols":100,"rows":30})).unwrap();
         assert_eq!(tag, "startChat");
-        assert_eq!(msg, json!({"type":"startChat","cols":100,"rows":30,
-                               "project":"p1","runtime":"pi"}));
+        assert_eq!(msg, json!({"type":"startChat","id":0,"cols":100,
+                               "rows":30,"project":"p1","runtime":"pi"}));
         // Archive targets the session even when a tab id is
         // present (tab target = empty-tab-node delete, host
         // rejects tabs that still have sessions).
@@ -353,14 +361,25 @@ mod remote_message_tests {
             "cmd":"deleteChat","tab":"t1","session":"s1",
             "kind":"chat"})).unwrap();
         assert_eq!(tag, "archive");
-        assert_eq!(msg, json!({"type":"archive","target":
+        assert_eq!(msg, json!({"type":"archive","id":0,"target":
             {"kind":"session","id":"s1"}}));
         // Shells close, they do not archive.
         let (msg, tag) = remote_message(&json!({
             "cmd":"deleteChat","tab":"t1","session":"s2",
             "kind":"shell"})).unwrap();
         assert_eq!(tag, "archive");
-        assert_eq!(msg, json!({"type":"close","session":"s2"}));
+        assert_eq!(msg, json!({"type":"close","id":0,"session":"s2"}));
+        // Stop/resume (Ctrl+Shift+X/R): id placeholder present,
+        // else daemon decode fails with PROTOCOL_MISMATCH.
+        let (msg, tag) = remote_message(&json!({
+            "cmd":"stopSession","session":"s3"})).unwrap();
+        assert_eq!(tag, "stop");
+        assert_eq!(msg, json!({"type":"stop","id":0,"session":"s3"}));
+        let (msg, _) = remote_message(&json!({
+            "cmd":"resumeSession","session":"s3",
+            "cols":90,"rows":28})).unwrap();
+        assert_eq!(msg, json!({"type":"resume","id":0,"session":"s3",
+                               "cols":90,"rows":28}));
         assert!(remote_message(&json!({"cmd":"openSession"})).is_none());
         assert!(remote_message(&json!({"cmd":"unpair"})).is_none());
     }
