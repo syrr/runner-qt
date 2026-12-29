@@ -49,13 +49,29 @@ int main(int argc, char **argv) {
         CHECK(st.pendingValid && st.pendingCol == 10);
         CHECK(st.compositionEnd());
         CHECK(st.anchorCol == 5 && st.anchorRow == 2);
-        // Suspend swallows composition; resume snaps to latest.
+        // Suspend swallows composition; a far sample while
+        // suspended is streaming noise, not latest, so resume
+        // keeps the confirmed anchor (paint's trusted
+        // detection moves it afterwards if the input box
+        // really moved).
         st.suspend();
         CHECK(!st.compositionStart(QStringLiteral("x")));
-        st.cursorSample(3, 20, true, false);
+        st.cursorSample(3, 20, true, false, 0, /*trusted=*/false,
+                        /*confirmable=*/false);
         st.resume();
         CHECK(st.state == imestate::State::Idle);
-        CHECK(st.anchorCol == 3 && st.anchorRow == 20);
+        CHECK(st.anchorCol == 5 && st.anchorRow == 2);
+        // Trusted far sample DURING composition (transient
+        // coloured cell at the parked position) must not
+        // pollute latest: compositionEnd would otherwise
+        // snap the anchor there for the next composition
+        // (boss 2026-12-29 candidate flicker).
+        CHECK(st.compositionStart(QStringLiteral("ni")));
+        st.cursorSample(79, 0, true, false, 0, /*trusted=*/true,
+                        /*confirmable=*/false);
+        CHECK(st.anchorCol == 5 && st.latestCol == 5);
+        CHECK(st.compositionEnd());
+        CHECK(st.anchorCol == 5 && st.anchorRow == 2);
         // Anchor cell survives geometry change (derived rect).
         r = st.anchorRect(40, 10, 9, 18, 360, 180);
         CHECK(r.x() + r.width() <= 360 &&

@@ -46,6 +46,20 @@ inline constexpr qint64 kCandidateMs = 80;
 inline constexpr int kMissLimit = 4;
 
 enum class Render { None, Hardware, Fake };
+
+// Is this cell the app-drawn fake cursor? Inverse always
+// counts. A bg-coloured cell counts only when isolated:
+// streaming text rows with a full-width background (agent
+// message/status rows) park the hidden cursor on a bg cell
+// at the right edge, and counting that re-latched the fake
+// cursor (and IME anchor) there mid-frame (boss 2026-12-29
+// candidate flicker). A real input-cursor block stands out
+// from both neighbours.
+inline bool isFakeCursorCell(bool inverse, bool bgColoured,
+                             bool leftSameBg, bool rightSameBg) {
+    if (inverse) return true;
+    return bgColoured && !leftSameBg && !rightSameBg;
+}
 enum class Event {
     None, Latched, MovedFar, Candidate,
     HeldMiss, HeldVisible, Released

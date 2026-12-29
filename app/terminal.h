@@ -293,6 +293,7 @@ private:
     // cannot flicker bar<->block (boss 2026-12-25).
     cursorstate::CursorLatch cursorLatch_;
     qint64 lastCursorHeldLogMs_ = -10000; // held-log throttle
+    qint64 lastImeAnchorLogMs_ = -10000;  // anchor-log throttle
     qint64 bellFlashUntilMs_ = 0;
     PerfStats perf_;
     bool localHost_ = false;

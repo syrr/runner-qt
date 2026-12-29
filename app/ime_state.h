@@ -158,10 +158,24 @@ struct ImeState {
     }
 
 private:
+    bool farFromAnchor(int col, int row) const {
+        return anchorValid &&
+               (row != anchorRow || qAbs(col - anchorCol) > 4);
+    }
     bool acceptSample(int col, int row) {
-        latestCol = col;
-        latestRow = row;
-        latestValid = true;
+        // While Composing/Suspended the anchor is frozen; a
+        // far sample then is streaming noise (parked cursor /
+        // transient coloured cell), and recording it as
+        // latest would let compositionEnd()/resume() snap
+        // the anchor there for the NEXT composition -- the
+        // candidate window flashing at the parked cell
+        // (boss 2026-12-29). Near moves still track latest
+        // (commit echo / input box drift).
+        if (state == State::Idle || !farFromAnchor(col, row)) {
+            latestCol = col;
+            latestRow = row;
+            latestValid = true;
+        }
         // A blank terminal's origin sample must not establish
         // the anchor: the first real cursor position (prompt
         // end, pi's parked input cell) is a far jump from
@@ -202,16 +216,14 @@ public:
         preedit = text;
         return true;
     }
-    // Commit or cancel: back to Idle, anchor snaps to latest.
+    // Commit or cancel: back to Idle, anchor snaps to latest
+    // -- unless latest is far from the frozen anchor, which
+    // means it was never confirmed as the input position.
     bool compositionEnd() {
         if (state == State::Suspended) return false;
         state = State::Idle;
         preedit.clear();
-        if (latestValid) {
-            anchorCol = latestCol;
-            anchorRow = latestRow;
-            anchorValid = true;
-        }
+        snapToLatest();
         return true;
     }
 
@@ -223,12 +235,16 @@ public:
         if (state == State::Suspended) state = State::Idle;
         preedit.clear();
         confirmPending(); // visible-cursor pending only
-        if (latestValid) {
+        snapToLatest();
+    }
+    void snapToLatest() {
+        if (latestValid && !farFromAnchor(latestCol, latestRow)) {
             anchorCol = latestCol;
             anchorRow = latestRow;
             anchorValid = true;
         }
     }
+
     // Snapshot restore / terminal reset: composition cannot
     // survive it; anchor validity is kept (same pane/geometry)
     // but the caller must reset+notify the IME.

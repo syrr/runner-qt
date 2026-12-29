@@ -927,8 +927,6 @@ void TerminalWidget::updateRenderState() {
     if (dirty != GHOSTTY_RENDER_STATE_DIRTY_PARTIAL) return;
     if (pendingDirtyRows_.size() != rows_)
         pendingDirtyRows_ = QVector<bool>(rows_, false);
-    bool detectedKnown = false, detectedFake = false;
-    int detectedCols = 1;
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                              &rowIter_);
@@ -972,7 +970,17 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
         cursorCol_, cursorRow_, true, x >= cols_,
         animClock_.elapsed(), /*trusted=*/false,
         /*confirmable=*/visible);
-    if (ime_.lastSampleEvent != imestate::SampleEvent::None) {
+    // Pending/rejected fire on every streaming sample;
+    // throttle them so ime.log keeps the useful transitions
+    // instead of rotating them away (boss log 2026-12-29:
+    // 1500+ anchor lines in minutes).
+    const bool noisySample =
+        ime_.lastSampleEvent == imestate::SampleEvent::Pending ||
+        ime_.lastSampleEvent == imestate::SampleEvent::Rejected;
+    if (ime_.lastSampleEvent != imestate::SampleEvent::None &&
+        (!noisySample ||
+         animClock_.elapsed() - lastImeAnchorLogMs_ >= 1000)) {
+        if (noisySample) lastImeAnchorLogMs_ = animClock_.elapsed();
         ime_log::write(QStringLiteral(
                            "term anchor-%1 sample=(%2,%3) "
                            "anchor=(%4,%5) pending=(%6,%7) "
@@ -983,9 +991,6 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
                                 : ime_.lastSampleEvent ==
                                         imestate::SampleEvent::Confirmed
                                     ? QStringLiteral("confirmed")
-                                : ime_.lastSampleEvent ==
-                                        imestate::SampleEvent::TrustedFar
-                                    ? QStringLiteral("trusted-far")
                                     : QStringLiteral("rejected"))
                            .arg(cursorCol_).arg(cursorRow_)
                            .arg(ime_.anchorCol).arg(ime_.anchorRow)
@@ -1007,9 +1012,8 @@ bool TerminalWidget::noteCursor(bool visible, bool inViewport,
 void TerminalWidget::noteDetectedFakeCursor(int x, int y) {
     const int col = qBound(0, x, qMax(0, cols_ - 1));
     const int row = qBound(0, y, qMax(0, rows_ - 1));
-    const bool moved = ime_.cursorSample(
-        col, row, true, false, animClock_.elapsed(),
-        /*trusted=*/true, /*confirmable=*/false);
+    ime_.cursorSample(col, row, true, false, animClock_.elapsed(),
+                      /*trusted=*/true, /*confirmable=*/false);
     if (ime_.lastSampleEvent ==
         imestate::SampleEvent::TrustedFar) {
         ime_log::write(QStringLiteral(
@@ -1025,7 +1029,6 @@ void TerminalWidget::noteDetectedFakeCursor(int x, int y) {
     // (cursor-blink pixel test). Not needed for correctness:
     // composition start imeNotify() re-queries the anchor
     // before the candidate window opens.
-    Q_UNUSED(moved);
 }
 
 bool TerminalWidget::refreshCursorPosition() {
@@ -1718,6 +1721,14 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
 
     bool detectedKnown = false, detectedFake = false;
     int detectedCols = 1;
+    // Neighbour tracking for isFakeCursorCell: a bg cell only
+    // counts when isolated from same-bg neighbours.
+    QColor prevDrawBg;
+    int prevCellRow = -1, prevCellX = -2;
+    bool cursorCellPending = false;
+    QColor cursorCellBg;
+    bool cursorCellInverse = false, cursorCellLeftSame = false;
+    int cursorCellEndX = -1;
     ghostty_render_state_get(render_,
                              GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
                              &rowIter_);
@@ -1767,18 +1778,41 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
             if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE)
                 std::swap(drawBg, drawFg);
             // Fake-cursor capture (see terminal.h): hidden
-            // hardware cursor parked on an inverse / explicitly
+            // hardware cursor parked on an inverse / isolated
             // bg-coloured cell = the app's own cursor. A plain
-            // cell under a hidden cursor (less/htop) is not one.
+            // cell under a hidden cursor (less/htop) is not
+            // one, and neither is a full-width bg row's cell
+            // (streaming message/status background).
+            if (cursorCellPending &&
+                viewportY == int(cursor.viewport_y) &&
+                x == cursorCellEndX) {
+                detectedFake = cursorstate::isFakeCursorCell(
+                    cursorCellInverse, cursorCellBg != bg,
+                    cursorCellLeftSame, drawBg == cursorCellBg);
+                cursorCellPending = false;
+            }
             if (!cursor.visible && cursor.viewport_has_value &&
                 viewportY == int(cursor.viewport_y) &&
                 x == int(cursor.viewport_x)) {
                 detectedKnown = true;
-                detectedFake =
-                    (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) ||
-                    drawBg != bg;
                 detectedCols = cellCols;
+                cursorCellPending = true;
+                cursorCellBg = drawBg;
+                cursorCellInverse =
+                    (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0;
+                cursorCellLeftSame =
+                    prevCellRow == viewportY && prevCellX == x - 1 &&
+                    prevDrawBg == drawBg;
+                cursorCellEndX = x + cellCols;
+                // Provisional until the right neighbour is
+                // seen; finalised above or after the row loop.
+                detectedFake = cursorstate::isFakeCursorCell(
+                    cursorCellInverse, cursorCellBg != bg,
+                    cursorCellLeftSame, false);
             }
+            prevDrawBg = drawBg;
+            prevCellRow = viewportY;
+            prevCellX = x;
             bool selected = hasSel && x >= rowSel.start_x && x <= rowSel.end_x;
             if (selected) drawBg = selection;
             if (drawBg != bg && rowsToPaint[viewportY])

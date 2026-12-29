@@ -31,6 +31,14 @@ static void pump(int ms) {
 }
 
 int main(int argc, char **argv) {
+    // Fake-cursor cell predicate: inverse always counts; a bg
+    // cell only when isolated (full-width bg rows park the
+    // hidden cursor on a same-bg neighbour cell).
+    CHECK(cursorstate::isFakeCursorCell(true, false, true, true));
+    CHECK(cursorstate::isFakeCursorCell(false, true, false, false));
+    CHECK(!cursorstate::isFakeCursorCell(false, true, true, false));
+    CHECK(!cursorstate::isFakeCursorCell(false, true, false, true));
+    CHECK(!cursorstate::isFakeCursorCell(false, false, false, false));
     QApplication app(argc, argv);
     TerminalWidget term;
     term.resize(720, 432);
