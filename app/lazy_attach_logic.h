@@ -50,6 +50,18 @@ inline Placeholder placeholderFor(bool inCurrentTab,
 // the fresh snapshot replaces it -- v0.23.33 keyed this off
 // placeholderShown, which backgrounding always sets, so every
 // switch flashed 正在加载.
+// Stopped-session copy must track host-reported resumability:
+// resumable=false means resume starts a fresh agent process and
+// old content does not return; unknown (older host) stays
+// neutral instead of claiming either outcome. Shells generic.
+enum class StoppedNote { Generic, Preserved, Fresh };
+inline StoppedNote stoppedNote(bool isShell, bool resumableKnown,
+                               bool resumable) {
+    if (isShell || !resumableKnown) return StoppedNote::Generic;
+    return resumable ? StoppedNote::Preserved
+                     : StoppedNote::Fresh;
+}
+
 inline bool shouldShowLoadingPlaceholder(bool hadSnapshot) {
     return !hadSnapshot;
 }

@@ -51,6 +51,14 @@ int main() {
           Placeholder::Stopped);
     CHECK(placeholderFor(false, "working", false) ==
           Placeholder::Lazy);
+    CHECK(stoppedNote(false, true, false) ==
+          StoppedNote::Fresh);
+    CHECK(stoppedNote(false, true, true) ==
+          StoppedNote::Preserved);
+    CHECK(stoppedNote(false, false, false) ==
+          StoppedNote::Generic);
+    CHECK(stoppedNote(true, true, false) ==
+          StoppedNote::Generic);
     CHECK(!shouldShowLoadingPlaceholder(true));
     CHECK(shouldShowLoadingPlaceholder(false));
 

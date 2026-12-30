@@ -652,6 +652,7 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 pendingArchivedSession_.clear();
             }
             if (SessionPane *pane = paneFor(host, session)) {
+                pane->resumeInFlight = false;
                 if (pane->status == "stopped")
                     pane->status = "starting";
                 pane->attached = false;
@@ -770,16 +771,32 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             }
         }
         if (tag == "resume") {
+            // Roll back the optimistic starting state even
+            // when no typed input is queued. The old code
+            // only did this for pendingResumeInput, and the
+            // benign-error suppression then keyed off the
+            // (now starting, not stopped) pane -- so a failed
+            // delegate resume (missing-id protocol mismatch
+            // in v0.23.48) flashed forever, blank, silently.
+            const QString failedSession =
+                ev["session"].toString();
             for (auto *tab : tabPages_)
                 for (auto *pane : tab->panes)
                     if (pane->host == host &&
-                        !pane->pendingResumeInput.isEmpty()) {
+                        (pane->session == failedSession ||
+                         (failedSession.isEmpty() &&
+                          pane->resumeInFlight))) {
                         pane->pendingResumeInput.clear();
+                        pane->resumeInFlight = false;
+                        pane->attached = false;
+                        pane->snapshotSeen = false;
                         if (pane->status == "starting") {
                             pane->status = "stopped";
                             showPanePlaceholder(pane);
                         }
+                        pane->refreshHeader(flashOn_);
                     }
+            refreshSessionUi();
         }
         if (tag == "resume" && host == pendingArchivedHost_ &&
             !pendingArchivedSession_.isEmpty()) {
@@ -2202,6 +2219,10 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
         chat.unreadSince = info["unreadSince"].toVariant().toLongLong();
         if (info["forkable"].isBool())
             chat.forkable = info["forkable"].toBool();
+        if (info["resumable"].isBool()) {
+            chat.resumableKnown = true;
+            chat.resumable = info["resumable"].toBool();
+        }
         QJsonObject checkout = info["checkout"].toObject();
         chat.branch = checkout["branch"].toString();
         chat.commit = checkout["commit"].toString();
@@ -2317,6 +2338,10 @@ void MainWindow::onOverview(const QString &host, const QJsonObject &overview) {
         chat.runtime = obj["runtime"].toString();
         chat.cwd = obj["cwd"].toString();
         chat.project = projectNames.value(obj["project"].toString());
+        if (obj["resumable"].isBool()) {
+            chat.resumableKnown = true;
+            chat.resumable = obj["resumable"].toBool();
+        }
         chat.archived = true;
         archived.append(chat);
     }
@@ -3287,7 +3312,18 @@ QString MainWindow::lazyPlaceholderNote() {
     return QStringLiteral("未加载（切换到此标签时加载）");
 }
 
-QString MainWindow::stoppedPlaceholderNote() {
+QString MainWindow::stoppedPlaceholderNote(
+        const SessionPane *pane) {
+    const auto note = lazy_attach::stoppedNote(
+        pane && pane->isShell, pane && pane->resumableKnown,
+        pane && pane->resumable);
+    if (note == lazy_attach::StoppedNote::Fresh)
+        return QStringLiteral(
+            "会话已停止，无已保存对话；按任意键将启动全新 "
+            "agent 进程，旧内容不会回来。");
+    if (note == lazy_attach::StoppedNote::Preserved)
+        return QStringLiteral(
+            "会话已停止，已保存对话仍在；按任意键恢复并继续。");
     return QStringLiteral("会话已停止，按任意键恢复。");
 }
 
@@ -3297,7 +3333,7 @@ void MainWindow::showPanePlaceholder(SessionPane *pane) {
                 pane->status.toStdString(),
                 pane->hadSnapshot)) {
     case lazy_attach::Placeholder::Stopped:
-        pane->showPlaceholder(stoppedPlaceholderNote());
+        pane->showPlaceholder(stoppedPlaceholderNote(pane));
         break;
     case lazy_attach::Placeholder::Lazy:
         pane->showPlaceholder(lazyPlaceholderNote());
@@ -3371,6 +3407,8 @@ bool MainWindow::attachPane(SessionPane *pane) {
                               .arg(chat->cwd.size())
                               .arg(chat->kind));
         pane->status = chat->status;
+        pane->resumableKnown = chat->resumableKnown;
+        pane->resumable = chat->resumable;
         pane->unread = unread_logic::merge(pane->unread,
                                            chat->unread,
                                            isPaneViewed(pane));
@@ -3647,6 +3685,8 @@ void MainWindow::openChat(const ChatInfo &chatIn) {
         pane->title =
             displayTitle(chat.host, chat.session, chat.title);
         pane->status = chat.status;
+        pane->resumableKnown = chat.resumableKnown;
+        pane->resumable = chat.resumable;
         // Activation attaches (lazy placeholder -> snapshot);
         // attaching before focusing would be refused as a
         // background pane.
@@ -3662,6 +3702,8 @@ void MainWindow::openChat(const ChatInfo &chatIn) {
     }
     SessionPane *pane = makePane(chat.host, chat.session, chat.title);
     pane->status = chat.status;
+    pane->resumableKnown = chat.resumableKnown;
+    pane->resumable = chat.resumable;
     pane->unread = chat.unread;
     pane->isShell = chat.isShell();
     pane->term->setSuppressBold(pane->isShell);
@@ -3693,6 +3735,8 @@ void MainWindow::openInSplit(const ChatInfo &chatIn, Qt::Orientation orientation
     }
     SessionPane *pane = makePane(chat.host, chat.session, chat.title);
     pane->status = chat.status;
+    pane->resumableKnown = chat.resumableKnown;
+    pane->resumable = chat.resumable;
     pane->unread = chat.unread;
     pane->isShell = chat.isShell();
     pane->term->setSuppressBold(pane->isShell);
@@ -3811,6 +3855,8 @@ void MainWindow::syncPanesWithOverview(
         pane->title = displayTitle(pane->host, pane->session,
                                    chat->title);
         pane->status = chat->status;
+        pane->resumableKnown = chat->resumableKnown;
+        pane->resumable = chat->resumable;
         // Sticky unread: overview refresh (incl. the one after
         // background attach) never clears it; only viewing does.
         pane->unread = unread_logic::merge(pane->unread,
@@ -3944,6 +3990,9 @@ void MainWindow::resumeSession(const ChatInfo &chat) {
     if (!ensureConnected(chat.host)) return;
     if (SessionPane *pane = paneFor(chat.host, chat.session)) {
         pane->status = "starting";
+        pane->resumeInFlight = true;
+        pane->resumableKnown = chat.resumableKnown;
+        pane->resumable = chat.resumable;
         pane->clearPlaceholder();
         refreshSessionUi();
     }

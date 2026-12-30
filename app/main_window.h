@@ -294,6 +294,8 @@ struct SessionPane : QWidget {
                         // `title` is the display title (manual
                         // override wins, see session_title_logic)
     bool unread = false, isShell = false;
+    bool resumableKnown = false, resumable = false;
+    bool resumeInFlight = false; // optimistic starting rollback
     bool attached = false;  // attach sent to the host
     bool snapshotSeen = false; // snapshot/output actually arrived
     bool placeholderShown = false; // terminal holds only the note
@@ -1644,7 +1646,8 @@ private:
     // settings change, and when panes come/go or stop.
     void rebalanceScrollback();
     static QString lazyPlaceholderNote();
-    static QString stoppedPlaceholderNote();
+    static QString stoppedPlaceholderNote(
+        const SessionPane *pane);
     // Put a non-attached pane into its placeholder state (reset
     // frees scrollback). No-op for a live current-tab pane: its
     // snapshot replaces whatever note is showing.

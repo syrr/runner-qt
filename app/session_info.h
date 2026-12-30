@@ -98,6 +98,11 @@ struct ChatInfo {
     // remote protocol has no archived list/unarchive).
     bool archived = false;
     bool forkable = true; // host-reported when known (local)
+    // Host-reported saved-conversation availability. Older
+    // hosts omit it: unknown must not be shown as either
+    // preserved or fresh-process (official ended copy).
+    bool resumableKnown = false;
+    bool resumable = false;
     bool unread = false;
     qint64 unreadSince = 0; // daemon unread_since (local)
     bool isShell() const { return kind == "shell"; }
@@ -112,7 +117,9 @@ struct ChatInfo {
                missionId == o.missionId &&
                missionTitle == o.missionTitle && handle == o.handle &&
                lead == o.lead && archived == o.archived &&
-               forkable == o.forkable && unread == o.unread &&
+               forkable == o.forkable &&
+               resumableKnown == o.resumableKnown &&
+               resumable == o.resumable && unread == o.unread &&
                unreadSince == o.unreadSince;
     }
     bool operator!=(const ChatInfo &o) const { return !(*this == o); }

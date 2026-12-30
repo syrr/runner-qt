@@ -729,10 +729,32 @@ fn emit_host_state_host(host: &str, state: &str, message: &str,
 }
 
 fn emit_error_host(host: &str, tag: &str, message: &str) {
+    emit_error_host_session(host, tag, "", message);
+}
+
+fn emit_error_host_session(host: &str, tag: &str, session: &str,
+                           message: &str) {
     crate::emit(json!({"event":"error","host":host,"tag":tag,
+                       "session":session,
                        "code":if host == LOCAL_HOST { "local" }
                               else { "delegate" },
                        "message":message}));
+}
+
+/// Session an action request targets, for exact error
+/// attribution in the UI (delegate envelope, local ops).
+fn request_session(args: &Value) -> String {
+    for path in [&["session_id"][..], &["session"][..],
+                 &["request", "session"][..],
+                 &["request", "target", "id"][..],
+                 &["source_session_id"][..]] {
+        let mut cur = args;
+        for key in path { cur = &cur[*key]; }
+        if let Some(s) = cur.as_str().filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+    }
+    String::new()
 }
 
 /// Capped diagnostic log for local attach failures (boss blank
@@ -812,9 +834,9 @@ const OVERVIEW_TIMEOUT: Duration = Duration::from_secs(15);
 struct Session {
     writer: Arc<Mutex<Stream>>,
     next_id: u64,
-    /// request id -> (tag, host, sent-at); host is LOCAL_HOST
-    /// for local ops, the computer id for delegate ops.
-    pending: HashMap<u64, (String, String, Instant)>,
+    /// request id -> (tag, host, sent-at, session); host is
+    /// LOCAL_HOST for local ops, the computer id for delegate.
+    pending: HashMap<u64, (String, String, Instant, String)>,
     /// 本机 node served/shown. Delegate remote access is
     /// always on and does not depend on this.
     local_enabled: bool,
@@ -896,11 +918,12 @@ impl Session {
         self.next_id += 1;
         let id = self.next_id;
         // Request enum is externally tagged: {"session_list_recent_direct":{}}
+        let session = request_session(&args);
         let mut request = serde_json::Map::new();
         request.insert(name.to_string(), args);
         let call = json!({"id": id, "request": Value::Object(request)});
         self.pending.insert(id, (tag.to_string(), host.to_string(),
-                                 Instant::now()));
+                                 Instant::now(), session));
         if let Err(err) = self.send(&Frame::json(REQUEST, &call)) {
             self.pending.remove(&id);
             return Err(err);
@@ -1079,12 +1102,12 @@ impl Session {
         }
         let round = self.overview_round;
         let dropped = self.pending.values()
-            .filter(|(tag, _, _)| tag.starts_with("overview:"))
+            .filter(|(tag, _, _, _)| tag.starts_with("overview:"))
             .count();
         diag(&format!(
             "overview round {round} timed out after {:?}:              dropping {dropped} pending, {} total in flight",
             self.overview_started.elapsed(), self.pending.len()));
-        self.pending.retain(|_, (tag, _, _)| {
+        self.pending.retain(|_, (tag, _, _, _)| {
             !tag.starts_with("overview:")
         });
         self.overview_parts = 0;
@@ -1204,7 +1227,7 @@ impl Session {
             RESPONSE => {
                 let Some(reply) = frame.decode_json() else { return Ok(()) };
                 let id = reply["id"].as_u64().unwrap_or(0);
-                let Some((tag, host, _sent_at)) = self.pending.remove(&id) else { return Ok(()) };
+                let Some((tag, host, _sent_at, session)) = self.pending.remove(&id) else { return Ok(()) };
                 // Response enum externally tagged, value is
                 // Result<T, ClientError>: {"Ok": ...} | {"Err": ...}
                 let Some((name, result)) = reply["response"].as_object()
@@ -1242,7 +1265,7 @@ impl Session {
                         }
                         _ if !tag.starts_with("overview:")
                             && tag != "appVersion" => {
-                            emit_error_host(&host, &tag, message);
+                            emit_error_host_session(&host, &tag, &session, message);
                         }
                         _ => {}
                     }
@@ -1392,7 +1415,7 @@ impl Session {
                     err["message"].as_str().unwrap_or("?"),
                     self.pending.len()));
                 let id = err["id"].as_u64().unwrap_or(0);
-                if let Some((tag, host, sent_at)) = self.pending.remove(&id) {
+                if let Some((tag, host, sent_at, session)) = self.pending.remove(&id) {
                     if tag == "delegate:follow" {
                         self.followed.remove(&host);
                     }
@@ -1419,7 +1442,7 @@ impl Session {
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
                     } else if tag != "appVersion"
                         && tag != "autoTakeControl" {
-                        emit_error_host(&host, &tag,
+                        emit_error_host_session(&host, &tag, &session,
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
                     }
                 }
@@ -2292,6 +2315,21 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_session_attributes_errors_exactly() {
+        // Delegate resume envelope and local resume op: the
+        // UI rolls back only this pane on failure.
+        assert_eq!(request_session(&json!({
+            "computer":"hp","request":{"type":"resume",
+            "id":0,"session":"s1"}})), "s1");
+        assert_eq!(request_session(&json!({
+            "session_id":"s2"})), "s2");
+        assert_eq!(request_session(&json!({
+            "request":{"type":"archive","target":
+            {"kind":"session","id":"s3"}}})), "s3");
+        assert_eq!(request_session(&json!({})), "");
+    }
 
     #[test]
     fn controller_normalizes_to_qt_shape() {
