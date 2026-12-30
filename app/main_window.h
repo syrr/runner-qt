@@ -310,6 +310,11 @@ struct SessionPane : QWidget {
     QPushButton *takeControlButton = nullptr;
     QString controllerKind; // you/desktop/browser/none/""
     qint64 lastAutoTakeMs = 0; // none-controller auto-take cooldown
+    // User bytes typed while stopped/starting: queued (capped)
+    // and replayed after the resume snapshot lands, so the
+    // first keystroke resumes instead of hitting a dead,
+    // foreign-controlled terminal.
+    QByteArray pendingResumeInput;
     QWidget *header = nullptr;
     QLabel *headerLabel = nullptr;
 

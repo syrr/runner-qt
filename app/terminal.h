@@ -199,7 +199,10 @@ public:
     // Scrollable rows currently held (scrollback + screen).
     qint64 scrollbackRows() const;
 signals:
-    void inputBytes(const QByteArray &data);
+    // userInitiated: key press / IME commit / paste, as opposed
+    // to automatic DA/focus/colour-scheme replies.
+    void inputBytes(const QByteArray &data,
+                    bool userInitiated = false);
     void gridSizeChanged(int cols, int rows);
 protected:
     void paintEvent(QPaintEvent *) override;

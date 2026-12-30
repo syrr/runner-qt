@@ -705,7 +705,7 @@ void MainWindow::restoreClosedTab() {
     refreshTitleTabs();
     focusPane(made[tab->focused], true); // attaches snapshot
     if (made[tab->focused]->status == "stopped")
-        showToast("会话已停止，右键标签可恢复");
+        showToast("会话已停止，按任意键恢复");
     saveLayout();
 }
 

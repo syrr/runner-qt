@@ -513,6 +513,11 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                     isActiveWindow() && !overlay_ && !picker_)
                     pane->term->setFocus();
                 maybeSendPendingShellCommand(pane);
+                if (!pane->pendingResumeInput.isEmpty()) {
+                    QByteArray queued = pane->pendingResumeInput;
+                    pane->pendingResumeInput.clear();
+                    sendInput(pane->host, pane->session, queued);
+                }
                 return;
             }
             pane->term->resetTerminal();
@@ -532,6 +537,11 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                     isActiveWindow() && !overlay_ && !picker_)
                 pane->term->setFocus();
             maybeSendPendingShellCommand(pane);
+            if (!pane->pendingResumeInput.isEmpty()) {
+                QByteArray queued = pane->pendingResumeInput;
+                pane->pendingResumeInput.clear();
+                sendInput(pane->host, pane->session, queued);
+            }
         }
     } else if (type == "resized") {
         // Host accepted a (possibly other-controller) size:
@@ -759,6 +769,18 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 pendingArchivedSession_.clear();
             }
         }
+        if (tag == "resume") {
+            for (auto *tab : tabPages_)
+                for (auto *pane : tab->panes)
+                    if (pane->host == host &&
+                        !pane->pendingResumeInput.isEmpty()) {
+                        pane->pendingResumeInput.clear();
+                        if (pane->status == "starting") {
+                            pane->status = "stopped";
+                            showPanePlaceholder(pane);
+                        }
+                    }
+        }
         if (tag == "resume" && host == pendingArchivedHost_ &&
             !pendingArchivedSession_.isEmpty()) {
             // Auto-resume failed: still open the unarchived
@@ -802,6 +824,8 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 "terminal is controlled elsewhere") {
             SessionPane *pane = paneFor(
                 host, ev["session"].toString());
+            if (pane && pane->status == "stopped")
+                return;
             if (pane && controller_logic::
                     suppressControlledElsewhereError(
                         tag.toStdString(),
@@ -3177,15 +3201,44 @@ SessionPane *MainWindow::makePane(const QString &host, const QString &session,
     // v0.23.28). QPointer guards pane teardown.
     QPointer<SessionPane> guard(pane);
     connect(pane->term, &TerminalWidget::inputBytes, this,
-            [guard](const QByteArray &data) {
+            [this, guard](const QByteArray &data,
+                          bool userInitiated) {
                 if (data.isEmpty() || !guard) return;
-                QByteArray hostUtf8 = guard->host.toUtf8();
-                QByteArray sessionUtf8 = guard->session.toUtf8();
-                rq_input(hostUtf8.constData(),
-                         sessionUtf8.constData(),
-                         reinterpret_cast<const unsigned char *>(
-                             data.constData()),
-                         size_t(data.size()));
+                // Stopped session: no live terminal, and its
+                // stale controller makes the daemon reject
+                // input as controlled elsewhere. User typing
+                // resumes it (attach takes control per path)
+                // and queues for replay after the snapshot;
+                // automatic replies are dropped, never resume.
+                // While starting (resume in flight, no
+                // snapshot yet) user bytes queue the same way.
+                if (guard->status == "stopped" ||
+                    (guard->status == "starting" &&
+                     !guard->snapshotSeen)) {
+                    if (!userInitiated) return;
+                    if (guard->pendingResumeInput.size() < 65536)
+                        guard->pendingResumeInput += data;
+                    if (controller_logic::shouldAutoResumeOnInput(
+                            guard->status.toStdString(), true)) {
+                        const ChatInfo *found =
+                            findChat(guard->host, guard->session);
+                        ChatInfo chat = found ? *found : ChatInfo{};
+                        if (!found) {
+                            chat.host = guard->host;
+                            chat.session = guard->session;
+                            chat.title = guard->title;
+                            chat.status = guard->status;
+                            chat.kind =
+                                guard->isShell ? "shell" : "chat";
+                        }
+                        showToast("正在恢复「" + chat.title + "」…");
+                        resumeSession(chat);
+                        if (guard->status == "stopped")
+                            guard->pendingResumeInput.clear();
+                    }
+                    return;
+                }
+                sendInput(guard->host, guard->session, data);
             });
     connect(pane->term, &TerminalWidget::gridSizeChanged, this,
             [this, pane](int cols, int rows) {
@@ -3235,7 +3288,7 @@ QString MainWindow::lazyPlaceholderNote() {
 }
 
 QString MainWindow::stoppedPlaceholderNote() {
-    return QStringLiteral("会话已停止，右键标签可恢复。");
+    return QStringLiteral("会话已停止，按任意键恢复。");
 }
 
 void MainWindow::showPanePlaceholder(SessionPane *pane) {
@@ -3599,7 +3652,7 @@ void MainWindow::openChat(const ChatInfo &chatIn) {
         // background pane.
         focusPane(pane, true);
         if (chat.status == "stopped")
-            showToast("会话已停止，右键标签可恢复");
+            showToast("会话已停止，按任意键恢复");
         return;
     }
     if (int(tabPages_.size()) >= tabs_logic::kMaxTabs) {
@@ -3618,7 +3671,7 @@ void MainWindow::openChat(const ChatInfo &chatIn) {
     addTab(pane);
     focusPane(pane, true); // attaches, or stopped placeholder
     if (chat.status == "stopped")
-        showToast("会话已停止，右键标签可恢复");
+        showToast("会话已停止，按任意键恢复");
 }
 
 void MainWindow::openInSplit(const ChatInfo &chatIn, Qt::Orientation orientation) {

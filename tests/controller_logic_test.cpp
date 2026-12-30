@@ -34,5 +34,11 @@ int main() {
         "attach", "terminal is controlled elsewhere", "browser"));
     assert(!suppressControlledElsewhereError(
         "input", "some other error", "browser"));
+    // Stopped placeholder: user typing auto-resumes,
+    // automatic replies never do.
+    assert(shouldAutoResumeOnInput("stopped", true));
+    assert(!shouldAutoResumeOnInput("stopped", false));
+    assert(!shouldAutoResumeOnInput("idle", true));
+    assert(!shouldAutoResumeOnInput("starting", true));
     std::cout << "controller_logic ok\n";
 }

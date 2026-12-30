@@ -45,6 +45,16 @@ inline bool suppressControlledElsewhereError(
            (showBanner(kind) || kind == "none");
 }
 
+// A stopped session has no live terminal to control: user
+// typing on its placeholder resumes it (attach then takes
+// control per path) instead of sending input that the daemon
+// rejects as controlled elsewhere. Automatic replies
+// (DA/focus/colour-scheme) must never resume a session.
+inline bool shouldAutoResumeOnInput(const std::string &status,
+                                    bool userInitiated) {
+    return status == "stopped" && userInitiated;
+}
+
 inline std::string bannerText(const std::string &kind,
                               const std::string &name) {
     if (kind == "desktop")

@@ -2463,7 +2463,7 @@ void TerminalWidget::keyPressEvent(QKeyEvent *event) {
     if (encodeKey(event, false, &out)) {
         scrollToBottom();
         clearSelection();
-        emit inputBytes(out);
+        emit inputBytes(out, true);
     }
 }
 
@@ -2623,7 +2623,7 @@ bool TerminalWidget::event(QEvent *e) {
         if (!ime->commitString().isEmpty()) {
             ime_.compositionEnd();
             scrollToBottom();
-            emit inputBytes(ime->commitString().toUtf8());
+            emit inputBytes(ime->commitString().toUtf8(), true);
             refreshCursorPosition();
             imeNotify("commit");
         } else if (!ime->preeditString().isEmpty()) {
@@ -2955,7 +2955,7 @@ void TerminalWidget::sendPasteText(const QString &text,
     out.truncate(int(written));
     if (!out.isEmpty()) {
         scrollToBottom();
-        emit inputBytes(out);
+        emit inputBytes(out, true);
     }
 }
 
