@@ -195,6 +195,9 @@ pub fn delegate_nodes_event(status: &Value, computers: &Value,
     json!({"event":"nodes","hosts":hosts,"selfId":self_id,
            "paired":paired,"localEnabled":local_enabled,
            "username":status["account"]["username"],
+           "displayName":status["account"]["display_name"],
+           "origin":status["origin"],
+           "hostName":status["host_name"],
            "remoteState":status["state"]["kind"],
            "remoteError":status["last_error"]})
 }
@@ -2512,6 +2515,8 @@ mod tests {
             "state": {"kind": "connected"},
             "account": {"username": "boss",
                         "display_name": "Boss"},
+            "origin": "https://hub.example",
+            "host_name": "HP",
             "fingerprint": "aaaa bbbb", "host_id": "7",
             "last_error": null});
         let computers = json!([
@@ -2529,6 +2534,9 @@ mod tests {
         assert!(ev.get("endpoints").is_none());
         assert_eq!(ev["selfId"], "aaaa bbbb");
         assert_eq!(ev["username"], "boss");
+        assert_eq!(ev["displayName"], "Boss");
+        assert_eq!(ev["origin"], "https://hub.example");
+        assert_eq!(ev["hostName"], "HP");
         assert_eq!(ev["paired"],
                    json!(["aaaa bbbb", "cccc dddd"]));
         assert_eq!(ev["hosts"].as_array().unwrap().len(), 3);

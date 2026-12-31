@@ -79,4 +79,43 @@ fullShortcuts() {
     };
 }
 
+
+// Account page (boss 2026-12-31): current user + login status
+// from daemon remote_status, read-only (delegate: qt holds no
+// credential, management stays in official Runner). Login
+// follows upstream signed_in(): connecting/connected/
+// reconnecting/paused are signed in; enrolling/confirming are
+// in-progress; off/stopped/unknown are not.
+inline bool accountSignedIn(const std::string &state) {
+    return state == "connecting" || state == "connected" ||
+           state == "reconnecting" || state == "paused";
+}
+inline std::string loginStatusText(const std::string &state,
+                                   bool hasUser) {
+    if (state == "enrolling") return "登录中（等待授权）";
+    if (state == "confirming") return "登录中（等待确认）";
+    if (accountSignedIn(state))
+        return hasUser ? "已登录" : "已登录（用户信息未返回）";
+    if (state == "stopped") return "未登录（已停止）";
+    if (state == "off" || state.empty()) return "未登录";
+    return "未登录（" + state + "）";
+}
+inline std::string remoteConnectionText(const std::string &state) {
+    if (state == "connected") return "已连接";
+    if (state == "connecting") return "连接中";
+    if (state == "reconnecting") return "重连中";
+    if (state == "paused") return "已暂停";
+    if (state == "enrolling" || state == "confirming")
+        return "未连接（登录中）";
+    if (state == "stopped") return "未连接（已停止）";
+    if (state == "off" || state.empty()) return "未连接";
+    return state;
+}
+// "Display (username)", collapsing duplicates/empties.
+inline std::string accountUserText(const std::string &display,
+                                   const std::string &username) {
+    if (display.empty()) return username;
+    if (username.empty() || username == display) return display;
+    return display + "（" + username + "）";
+}
 } // namespace settings_logic

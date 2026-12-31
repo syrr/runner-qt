@@ -331,8 +331,10 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         refreshSessionUi();
     } else if (type == "nodes") {
         localEnabled_ = ev["localEnabled"].toBool(true);
-        if (!ev["username"].toString().isEmpty())
-            accountUser_ = ev["username"].toString();
+        accountUser_ = ev["username"].toString();
+        accountDisplayName_ = ev["displayName"].toString();
+        remoteOrigin_ = ev["origin"].toString();
+        hostName_ = ev["hostName"].toString();
         remoteState_ = ev["remoteState"].toString();
         remoteError_ = ev["remoteError"].toString();
         // Delegate 401/auth errors belong to the official

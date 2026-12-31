@@ -820,17 +820,39 @@ void MainWindow::openSettings(int page) {
     accFont.setBold(true);
     accTitle->setFont(accFont);
     accLayout->addWidget(accTitle);
-    QString accountLine = "委托本机官方 Runner";
-    if (!accountUser_.isEmpty())
-        accountLine += "：" + accountUser_;
+    // Current user + login status (boss 2026-12-31), read-only
+    // from daemon remote_status via delegate; qt holds no
+    // credential and offers no login/logout management.
+    auto *accForm = new QFormLayout;
+    accForm->setContentsMargins(0, 0, 0, 0);
+    auto accRow = [&](const QString &label, const QString &value) {
+        auto *v = new QLabel(value.isEmpty() ? "—" : value, account);
+        v->setWordWrap(true);
+        v->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        accForm->addRow(label, v);
+    };
+    std::string state = remoteState_.toStdString();
+    QString user = QString::fromStdString(settings_logic::accountUserText(
+        accountDisplayName_.toStdString(),
+        accountUser_.toStdString()));
+    accRow("当前用户", user.isEmpty() ? "未登录" : user);
+    accRow("登录状态", QString::fromStdString(
+               settings_logic::loginStatusText(
+                   state, !accountUser_.isEmpty() ||
+                              !accountDisplayName_.isEmpty())));
+    accRow("远程连接", QString::fromStdString(
+               settings_logic::remoteConnectionText(state)));
+    if (!hostName_.isEmpty()) accRow("本机节点", hostName_);
+    if (!remoteOrigin_.isEmpty()) accRow("服务", remoteOrigin_);
     if (!remoteError_.isEmpty())
-        accountLine += " · 远程不可用：" + remoteError_ +
-                       "（请在官方 Runner 中检查登录）";
-    else if (!remoteState_.isEmpty())
-        accountLine += " · " + remoteState_;
-    auto *accountLabel = new QLabel(accountLine, account);
-    accountLabel->setWordWrap(true);
-    accLayout->addWidget(accountLabel);
+        accRow("最近错误", remoteError_ +
+                   "（请在官方 Runner 中检查登录）");
+    accLayout->addLayout(accForm);
+    auto *accNote = new QLabel(
+        "委托本机官方 Runner 连接远程节点；登录与账户管理请在官方 Runner 中进行。",
+        account);
+    accNote->setWordWrap(true);
+    accLayout->addWidget(accNote);
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);
     makeScrollPage(account, settings_logic::kAccountPage);

@@ -132,6 +132,29 @@ int main() {
         CHECK(code.find("(Ctrl+Shift+Z)") == std::string::npos);
     }
 #endif
+    // Account user/login status (boss 2026-12-31).
+    CHECK(accountSignedIn("connected"));
+    CHECK(accountSignedIn("paused"));
+    CHECK(!accountSignedIn("off"));
+    CHECK(!accountSignedIn("enrolling"));
+    CHECK(loginStatusText("connected", true) == "已登录");
+    CHECK(loginStatusText("connected", false) ==
+          "已登录（用户信息未返回）");
+    CHECK(loginStatusText("enrolling", false) ==
+          "登录中（等待授权）");
+    CHECK(loginStatusText("confirming", true) ==
+          "登录中（等待确认）");
+    CHECK(loginStatusText("off", false) == "未登录");
+    CHECK(loginStatusText("", false) == "未登录");
+    CHECK(loginStatusText("stopped", false) == "未登录（已停止）");
+    CHECK(remoteConnectionText("connected") == "已连接");
+    CHECK(remoteConnectionText("reconnecting") == "重连中");
+    CHECK(remoteConnectionText("paused") == "已暂停");
+    CHECK(remoteConnectionText("off") == "未连接");
+    CHECK(accountUserText("Boss", "boss") == "Boss（boss）");
+    CHECK(accountUserText("", "boss") == "boss");
+    CHECK(accountUserText("boss", "boss") == "boss");
+    CHECK(accountUserText("", "") == "");
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

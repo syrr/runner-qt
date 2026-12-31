@@ -969,7 +969,8 @@ private:
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
     QJsonArray hosts_;
-    QString selfId_, accountUser_;
+    QString selfId_, accountUser_, accountDisplayName_;
+    QString remoteOrigin_, hostName_;
     // Delegate directory state from remote_status (official
     // Runner owns sign-in; a 401 there surfaces here once).
     QString remoteState_, remoteError_, remoteErrorShown_;
