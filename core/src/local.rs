@@ -199,6 +199,26 @@ pub fn delegate_nodes_event(status: &Value, computers: &Value,
            "remoteError":status["last_error"]})
 }
 
+/// One-line discriminator for "remote nodes vanished" reports
+/// (boss 2026-12-31): daemon remote state + directory counts,
+/// no node names/ids. state=off/stopped/paused or an error
+/// means the daemon/hub side lost the directory; state=
+/// connected with hosts=1 means the hub list itself returned
+/// self-only. Neither is something qt writes: startup only
+/// reads remote_status/remote_computers and follows paired
+/// online hosts (allowlist has no logout/pause/forget).
+pub fn delegate_nodes_diag(status: &Value, computers: &Value) -> String {
+    let hosts = computers.as_array().cloned().unwrap_or_default();
+    let count = |key: &str| hosts.iter()
+        .filter(|h| h[key].as_bool() == Some(true)).count();
+    format!(
+        "delegate nodes state={} error={} hosts={} self={} paired={} online={}",
+        status["state"]["kind"].as_str().unwrap_or("?"),
+        status["last_error"].as_str().unwrap_or("-"),
+        hosts.len(), count("self"), count("paired"),
+        count("online"))
+}
+
 pub enum LocalCmd {
     /// One Qt command object (same shape as rq_command input).
     Cmd(Value),
@@ -963,6 +983,7 @@ impl Session {
                 let status = self.delegate_status.clone()
                     .unwrap_or_else(|| json!({}));
                 let local = crate::with_state(|st| st.local_enabled);
+                diag(&delegate_nodes_diag(&status, computers));
                 crate::emit(delegate_nodes_event(
                     &status, computers, local));
             }
@@ -1250,10 +1271,14 @@ impl Session {
                                 "auto take_back failed: {message}"));
                         }
                         "delegate:status" => {
+                            diag(&format!(
+                                "delegate status error: {message}"));
                             emit_error_host("", "nodes", message);
                             self.delegate_nodes_part_done(0b01);
                         }
                         "delegate:computers" => {
+                            diag(&format!(
+                                "delegate computers error: {message}"));
                             emit_error_host("", "nodes", message);
                             self.delegate_nodes_part_done(0b10);
                         }
@@ -2513,6 +2538,11 @@ mod tests {
                                         &Value::Null, false);
         assert_eq!(bare["hosts"].as_array().unwrap().len(), 0);
         assert_eq!(bare["selfId"], "");
+        // Diag summary: counts only, no names/ids.
+        let line = delegate_nodes_diag(&status, &computers);
+        assert_eq!(line, "delegate nodes state=connected \
+            error=- hosts=3 self=1 paired=2 online=2");
+        assert!(!line.contains("desk"));
     }
 
     #[test]

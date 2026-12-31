@@ -261,6 +261,19 @@ QString ensureDaemon(bool allowDownload) {
     if (probe.answers) return {};
     if (probe.mismatch)
         return "本地 runnerd 协议不匹配，请先更新官方 Runner";
+    // A runnerd process that is not answering yet is starting
+    // or wedged; official connect_or_spawn waits on its lock
+    // instead of spawning. Spawning a duplicate only exits on
+    // the daemon lock, and copying over the exe-dir binary
+    // while it runs fails -- so wait, then report, never spawn
+    // beside a live process (boss 2026-12-31 remote nodes
+    // vanished after qt start; rule out qt replacing daemon).
+    if (!runnerdPids().isEmpty()) {
+        if (waitForIpc(10)) return {};
+        return "runnerd 进程存在但 IPC 10 秒内未应答，未另起进程；"
+               "请看 " +
+               appDataDir() + "/logs/runnerd.log";
+    }
     bool exeDirHas = QFile::exists(exeRunnerd());
     QString error;
     if (!exeDirHas) {

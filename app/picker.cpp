@@ -12,6 +12,12 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
     }
     pickerMode_ = mode;
     pickerSplit_ = split;
+    // Opening H/K/+ re-fetches the delegate directory, like
+    // the official refresh button: a first fetch that landed
+    // while the hub list was transiently self-only otherwise
+    // sticks until a remote/status change (boss 2026-12-31).
+    // Daemon caches the hub list 5s, bounding the cost.
+    sendCommand({{"cmd", "refreshNodes"}});
     pickerSplitOrientation_ = orientation;
     if (overlay_) closeOverlay(false);
     // Child overlay, not Qt::Popup: a popup top-level kept

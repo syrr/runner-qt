@@ -24,14 +24,18 @@ inline const char *kLatestReleaseApi =
 
 enum class Source {
     Running,      // IPC answered; touch nothing
+    ProcessSilent,// runnerd process exists, IPC silent: wait,
+                  // never spawn a duplicate or copy over it
     ExeDir,       // runnerd.exe beside runner-qt.exe
     OfficialCopy, // copy from an official install / app-data bin
     Download,     // no local source; upstream installer needed
 };
 
 inline Source decide(bool ipcAnswers, bool exeDirHasRunnerd,
-                     bool officialSourceExists) {
+                     bool officialSourceExists,
+                     bool processRunning = false) {
     if (ipcAnswers) return Source::Running;
+    if (processRunning) return Source::ProcessSilent;
     if (exeDirHasRunnerd) return Source::ExeDir;
     if (officialSourceExists) return Source::OfficialCopy;
     return Source::Download;

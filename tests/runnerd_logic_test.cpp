@@ -8,6 +8,10 @@ int main() {
     assert(decide(false, true, true) == Source::ExeDir);
     assert(decide(false, false, true) == Source::OfficialCopy);
     assert(decide(false, false, false) == Source::Download);
+    // Process present but IPC silent: never spawn a duplicate.
+    assert(decide(false, true, true, true) ==
+           Source::ProcessSilent);
+    assert(decide(true, false, false, true) == Source::Running);
     auto c = officialCandidates("C:\\A", "C:\\L", "C:\\P");
     assert(c.size() == 3 && c[0].alreadyNamedRunnerd &&
            !c[1].alreadyNamedRunnerd);
