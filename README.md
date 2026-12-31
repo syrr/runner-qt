@@ -402,19 +402,27 @@ Working (pending device verification on Windows):
 - Delegate-only (companion mode removed 2026-12-29): RunnerQt
   holds no account credential, enrollment, presence or pairing
   keys of its own, so it never appears as a second device.
-  The 本机 node and all remote nodes ride the already-running
-  official Runner daemon over its named pipe as client
-  "runner-qt" (never "app", never SHUTDOWN/takeover, never
-  spawns it). Remote access uses only the allowlisted
+  The 本机 node and all remote nodes ride the local runnerd
+  over its named pipe as client "runner-qt" (never "app").
+  runnerd management (2026-12-31): the pipe is probed first
+  and an answering daemon is left alone; otherwise RunnerQt
+  starts runnerd.exe from beside its own exe, copying it
+  (plus ConPTY companions) from an official Runner install
+  when missing there, or -- explicit Settings -> 账户 action
+  only -- downloads the official upstream installer (no
+  standalone runnerd.exe asset exists upstream), verifies
+  its SHA-256, silently installs it and copies the daemon
+  binary over. Settings -> 账户 shows process/IPC status
+  and offers start / takeover restart (refused by runnerd
+  while the official app is connected). Remote access uses only the allowlisted
   use-level ops (`remote_status`, `remote_computers`,
   `remote_overview`, `remote_follow`, `remote_request`,
   `remote_pair`); account/trust/route management stays in the
   official Runner. Local sessions list / attach
   (GhosttyBinary snapshot restore) / input / resize / create
   chat+shell / archive / rename / resume / status +
-  notifications. Official Runner not running -> 本机 shows
-  未运行 and auto-connects when it appears; daemon restart /
-  update takeover reconnects and re-attaches open tabs.
+  notifications. Daemon restart / update takeover reconnects
+  and re-attaches open tabs.
   本机 toggle in Settings -> 账户 (default on; off stops the
   local overview/notifications, delegate remote keeps working
   over the same pipe). The delegate self computer is the same

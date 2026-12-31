@@ -485,7 +485,7 @@ void MainWindow::openSettings(int page) {
     auto *dLayout = new QVBoxLayout(directPage);
     dLayout->setContentsMargins(0, 0, 0, 0);
     auto *localCheck = new QCheckBox(
-        "连接本地 Runner 进程（本机节点，connect-only）", directPage);
+        "连接本地 Runner 进程（本机节点）", directPage);
     localCheck->setChecked(localEnabled_);
     connect(localCheck, &QCheckBox::toggled, this, [this](bool on) {
         localEnabled_ = on;
@@ -494,6 +494,48 @@ void MainWindow::openSettings(int page) {
         refreshSessionUi();
     });
     dLayout->addWidget(localCheck);
+    // runnerd management (boss 2026-12-31): process/IPC
+    // status, start (exe-dir copy / official copy / upstream
+    // download), takeover restart.
+    {
+        auto *heading = sectionHeading("runnerd 进程", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *status = new QLabel(
+            runnerdStatusText_.isEmpty()
+                ? QStringLiteral("正在检查…")
+                : runnerdStatusText_,
+            directPage);
+        status->setWordWrap(true);
+        settingsRunnerdStatus_ = status;
+        dLayout->addWidget(status);
+        auto *row = new QHBoxLayout;
+        auto *refreshBtn = new QPushButton("刷新状态", directPage);
+        auto *startBtn = new QPushButton("启动 runnerd", directPage);
+        auto *restartBtn =
+            new QPushButton("重启 runnerd", directPage);
+        connect(refreshBtn, &QPushButton::clicked, this,
+                [this] { refreshRunnerdStatus(); });
+        connect(startBtn, &QPushButton::clicked, this,
+                [this] { startRunnerdClicked(); });
+        connect(restartBtn, &QPushButton::clicked, this,
+                [this] { restartRunnerdClicked(); });
+        row->addWidget(refreshBtn);
+        row->addWidget(startBtn);
+        row->addWidget(restartBtn);
+        row->addStretch();
+        dLayout->addLayout(row);
+        auto *note = new QLabel(
+            "IPC 应答时保持现有连接逻辑；未运行时优先启动 exe "
+            "目录下的 runnerd.exe，缺失时从官方 Runner 安装复制，"
+            "仍缺失时下载 upstream 官方安装包获取。重启会停止全部"
+            "会话，官方 Runner 连接中会被拒绝。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+        refreshRunnerdStatus();
+    }
     auto *directTable = new QTableWidget(0, 3, directPage);
     directTable->setHorizontalHeaderLabels(
         {"节点", "状态", "当前线路"});

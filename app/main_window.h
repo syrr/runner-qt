@@ -867,6 +867,23 @@ public:
     // list is exposed; see agent_discovery.h).
     QVector<agent_discovery::Detected> agentsForHost(const QString &host);
 
+    // runnerd management (app/runnerd.cpp, boss 2026-12-31):
+    // probe IPC, start from exe dir / official copy, download
+    // upstream installer on explicit action, takeover restart.
+    void ensureRunnerdAtStartup();
+    void refreshRunnerdStatus();
+    void startRunnerdClicked();
+    void restartRunnerdClicked();
+    void confirmDownloadRunnerd();
+    void downloadRunnerdInstaller(const QString &url,
+                                  const QString &name,
+                                  const QString &sha256);
+    void installRunnerdFromInstaller(const QString &installerPath);
+    void setRunnerdStatus(const QString &text);
+    std::atomic<bool> runnerdBusy_{false};
+    QString runnerdStatusText_;
+    QPointer<QLabel> settingsRunnerdStatus_;
+
     void showToast(const QString &text);
     // Error surface that stays visible over a modal dialog
     // (Settings/PIN): a toast on the main window sits behind the

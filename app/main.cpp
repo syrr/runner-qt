@@ -4376,8 +4376,10 @@ int main(int argc, char *argv[]) {
         [&window](Qt::ColorScheme) { window.applyTheme(); });
 #endif
     // Delegate-only: no enrollment gate. Local + remote both
-    // ride the official runnerd pipe; if it is down the window
-    // still shows with the 未运行 prompt.
+    // ride the runnerd pipe. Boss 2026-12-31: if the pipe
+    // does not answer, start runnerd from the exe directory /
+    // official copy (download is a settings action only).
+    window.ensureRunnerdAtStartup();
     window.show();
     rq_init(eventCallback, &window);
     return app.exec();

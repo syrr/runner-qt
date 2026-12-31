@@ -3,10 +3,11 @@
 //! Talks to the already-running official Runner daemon over its
 //! named pipe (Windows) / unix socket, exactly like the official
 //! CLI: HELLO {exe_sha256:"", client:"runner-qt"} — never "app",
-//! so we cannot block the official app's update takeover. We never
-//! send SHUTDOWN/takeover and never call remote_* management ops;
-//! exit is disconnect only. If the daemon is not running we report
-//! a clear disconnected state and retry; we never spawn it.
+//! so we cannot block the official app's update takeover. The core
+//! never sends SHUTDOWN/takeover and never calls remote_*
+//! management ops; exit is disconnect only. Daemon lifecycle
+//! (probe/start/restart, boss 2026-12-31) lives in the Qt layer
+//! (app/runnerd.cpp), not here.
 //!
 //! Daemon state is synthesized into the event shapes the Qt
 //! side consumes (overview / status / snapshot / output /
