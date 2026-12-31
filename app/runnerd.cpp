@@ -35,10 +35,26 @@ struct Probe {
 };
 
 QString exeDir() { return QCoreApplication::applicationDirPath(); }
-QString exeRunnerd() { return exeDir() + "/runnerd.exe"; }
 QString envPath(const char *name) {
     return QString::fromLocal8Bit(qgetenv(name));
 }
+QString appDataDir(); // below
+// Temp extract run (boss 2026-12-31: 7z Temp dir, IPC
+// connected, no exe-dir runnerd.exe): the exe dir is
+// ephemeral, so the daemon copy lives in the official
+// app-data bin dir instead of beside our exe.
+bool exeDirIsTemp() {
+    QString temp =
+        QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    if (temp.isEmpty()) temp = envPath("TEMP");
+    return runnerd_logic::isUnderTempDir(
+        QDir::toNativeSeparators(exeDir()).toStdString(),
+        QDir::toNativeSeparators(temp).toStdString());
+}
+QString daemonDir() {
+    return exeDirIsTemp() ? appDataDir() + "/bin" : exeDir();
+}
+QString exeRunnerd() { return daemonDir() + "/runnerd.exe"; }
 QString appDataDir() {
     QString base = envPath("APPDATA");
     if (base.isEmpty())
@@ -227,6 +243,7 @@ QString copyFromOfficial(QString *error) {
             QFileInfo(exeRunnerd()).canonicalFilePath())
             continue;
         if (!QFile::exists(src)) continue;
+        QDir().mkpath(daemonDir());
         if (!copyAtomic(src, exeRunnerd(), error)) return {};
         QString srcDir = QFileInfo(src).absolutePath();
         for (const auto &name : runnerd_logic::companionNames()) {
@@ -234,7 +251,7 @@ QString copyFromOfficial(QString *error) {
                                 QString::fromStdString(name);
             if (QFile::exists(companion))
                 copyAtomic(companion,
-                           exeDir() + "/" +
+                           daemonDir() + "/" +
                                QString::fromStdString(name),
                            error);
         }
@@ -316,8 +333,15 @@ void MainWindow::refreshRunnerdStatus() {
         if (!pids.isEmpty() && !probe.answers)
             text += "（PID " +
                     QString::number(pids.first()) + "）";
-        text += "\nexe 目录：" + exeRunnerd() +
-                (exeDirHas ? "（存在）" : "（不存在）");
+        text += exeDirIsTemp()
+                    ? "\n临时目录运行：runnerd 副本位置 " +
+                          exeRunnerd() +
+                          (exeDirHas ? "（存在）" : "（不存在）") +
+                          (probe.answers
+                               ? "；IPC 已连接，无需副本"
+                               : "")
+                    : "\nexe 目录：" + exeRunnerd() +
+                          (exeDirHas ? "（存在）" : "（不存在）");
         QMetaObject::invokeMethod(
             this,
             [this, text, self] {

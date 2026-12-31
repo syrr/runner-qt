@@ -42,6 +42,18 @@ int main() {
     assert(args.size() == 10 && args[3] == "C:\\A\\com.wycstudios.runner\\logs");
     assert(statusText(true, 42, true, true).find("42") !=
            std::string::npos);
+    // Temp extract dir detection (boss 2026-12-31).
+    assert(isUnderTempDir(
+        "C:\\Users\\b\\AppData\\Local\\Temp\\7zO123\\x",
+        "C:\\Users\\b\\AppData\\Local\\Temp"));
+    assert(isUnderTempDir("c:/users/b/appdata/local/temp/7z",
+                           "C:\\Users\\B\\AppData\\Local\\Temp\\"));
+    assert(!isUnderTempDir("C:\\Tools\\runner-qt",
+                            "C:\\Users\\b\\AppData\\Local\\Temp"));
+    assert(!isUnderTempDir(
+        "C:\\Users\\b\\AppData\\Local\\Temp2\\x",
+        "C:\\Users\\b\\AppData\\Local\\Temp"));
+    assert(!isUnderTempDir("", "C:\\Temp"));
     std::printf("runnerd-logic ok\n");
     return 0;
 }

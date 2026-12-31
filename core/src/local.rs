@@ -202,6 +202,26 @@ pub fn delegate_nodes_event(status: &Value, computers: &Value,
            "remoteError":status["last_error"]})
 }
 
+/// User-facing text for a delegate directory failure, or
+/// None to stay silent. remote_computers timing out after
+/// 45000 ms (boss 2026-12-31) is the daemon's server-side
+/// request deadline (upstream REMOTE_REQUEST_TIMEOUT=45s):
+/// computers() holds the directory lock across the hub list
+/// HTTP call, so a hung hub query blocks every directory
+/// request behind it. With a cached list we keep showing it
+/// silently; without one, say what happened in Chinese
+/// instead of the raw protocol message.
+pub fn delegate_nodes_error(message: &str,
+                            has_cached: bool) -> Option<String> {
+    if message.contains("timed out") {
+        if has_cached { return None; }
+        return Some("远程节点列表请求超时：本地 Runner 向 hub 查询超过 45 秒。\
+                     请检查官方 Runner 登录与网络，稍后打开面板重试；本机不受影响"
+            .to_string());
+    }
+    Some(message.to_string())
+}
+
 /// One-line discriminator for "remote nodes vanished" reports
 /// (boss 2026-12-31): daemon remote state + directory counts,
 /// no node names/ids. state=off/stopped/paused or an error
@@ -871,6 +891,11 @@ struct Session {
     /// Nodes fetch parts still outstanding (1=status,
     /// 2=computers); nodes event emits when both land.
     delegate_nodes_wait: u8,
+    /// A refresh arrived while a directory fetch was in
+    /// flight: coalesce into one follow-up fetch instead of
+    /// stacking remote_computers requests behind the
+    /// daemon directory lock (45s timeout, boss 2026-12-31).
+    delegate_nodes_pending: bool,
     attaches: HashMap<u64, Attach>,
     attach_by_session: HashMap<String, u64>,
     latest_projects: Value,
@@ -900,6 +925,7 @@ impl Session {
             delegate_status: None,
             delegate_computers: None,
             delegate_nodes_wait: 0,
+            delegate_nodes_pending: false,
             attaches: HashMap::new(),
             attach_by_session: HashMap::new(),
             latest_projects: json!([]),
@@ -960,6 +986,10 @@ impl Session {
     /// Fetch remote_status + remote_computers; the nodes event
     /// emits when both replies land (either may error first).
     fn request_delegate_nodes(&mut self) {
+        if self.delegate_nodes_wait != 0 {
+            self.delegate_nodes_pending = true;
+            return;
+        }
         self.delegate_nodes_wait = 0b11;
         let _ = self.request_host("remote_status", json!({}),
                                   "delegate:status", "");
@@ -969,6 +999,10 @@ impl Session {
 
     /// Computers only (remote/status event already gave status).
     fn request_delegate_computers(&mut self) {
+        if self.delegate_nodes_wait & 0b10 != 0 {
+            self.delegate_nodes_pending = true;
+            return;
+        }
         self.delegate_nodes_wait |= 0b10;
         let _ = self.request_host("remote_computers", json!({}),
                                   "delegate:computers", "");
@@ -989,6 +1023,10 @@ impl Session {
                 diag(&delegate_nodes_diag(&status, computers));
                 crate::emit(delegate_nodes_event(
                     &status, computers, local));
+            }
+            if self.delegate_nodes_pending {
+                self.delegate_nodes_pending = false;
+                self.request_delegate_nodes();
             }
         }
     }
@@ -1276,13 +1314,21 @@ impl Session {
                         "delegate:status" => {
                             diag(&format!(
                                 "delegate status error: {message}"));
-                            emit_error_host("", "nodes", message);
+                            if let Some(text) = delegate_nodes_error(
+                                &message,
+                                self.delegate_computers.is_some()) {
+                                emit_error_host("", "nodes", &text);
+                            }
                             self.delegate_nodes_part_done(0b01);
                         }
                         "delegate:computers" => {
                             diag(&format!(
                                 "delegate computers error: {message}"));
-                            emit_error_host("", "nodes", message);
+                            if let Some(text) = delegate_nodes_error(
+                                &message,
+                                self.delegate_computers.is_some()) {
+                                emit_error_host("", "nodes", &text);
+                            }
                             self.delegate_nodes_part_done(0b10);
                         }
                         "delegate:follow" | "delegate:overview" => {
@@ -1463,12 +1509,20 @@ impl Session {
                         }
                     } else if tag == "delegate:status" {
                         self.delegate_nodes_part_done(0b01);
-                        emit_error_host("", "nodes",
-                            err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
+                        if let Some(text) = delegate_nodes_error(
+                            err["message"].as_str()
+                                .unwrap_or("本地 Runner 请求失败"),
+                            self.delegate_computers.is_some()) {
+                            emit_error_host("", "nodes", &text);
+                        }
                     } else if tag == "delegate:computers" {
                         self.delegate_nodes_part_done(0b10);
-                        emit_error_host("", "nodes",
-                            err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
+                        if let Some(text) = delegate_nodes_error(
+                            err["message"].as_str()
+                                .unwrap_or("本地 Runner 请求失败"),
+                            self.delegate_computers.is_some()) {
+                            emit_error_host("", "nodes", &text);
+                        }
                     } else if tag != "appVersion"
                         && tag != "autoTakeControl" {
                         emit_error_host_session(&host, &tag, &session,
@@ -2551,6 +2605,20 @@ mod tests {
         assert_eq!(line, "delegate nodes state=connected \
             error=- hosts=3 self=1 paired=2 online=2");
         assert!(!line.contains("desk"));
+    }
+
+    #[test]
+    fn delegate_nodes_timeout_error_text() {
+        let raw = "request remote_computers timed out after 45000 ms";
+        // Cached list: silent, stale list keeps showing.
+        assert_eq!(delegate_nodes_error(raw, true), None);
+        // No cache: Chinese explanation, no raw protocol text.
+        let text = delegate_nodes_error(raw, false).unwrap();
+        assert!(text.contains("超时") && text.contains("45"));
+        assert!(!text.contains("remote_computers"));
+        // Other errors pass through.
+        assert_eq!(delegate_nodes_error("boom", true).as_deref(),
+                   Some("boom"));
     }
 
     #[test]

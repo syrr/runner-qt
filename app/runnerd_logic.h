@@ -128,6 +128,29 @@ inline std::vector<std::string> daemonArgs(
             "--home-dir",     homeDir};
 }
 
+// Boss 2026-12-31: running from a 7z Temp extract dir --
+// exe dir is ephemeral (cleaned on close, locked while
+// running), so never copy/spawn runnerd there; use the
+// official app-data bin location instead. Case-insensitive,
+// slash-normalised, path-boundary aware.
+inline bool isUnderTempDir(const std::string &exeDir,
+                           const std::string &tempDir) {
+    auto norm = [](std::string v) {
+        for (char &c : v) {
+            if (c == '/') c = '\\';
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        while (v.size() > 3 && v.back() == '\\') v.pop_back();
+        return v;
+    };
+    std::string dir = norm(exeDir), temp = norm(tempDir);
+    if (dir.empty() || temp.empty()) return false;
+    if (dir == temp) return true;
+    return dir.size() > temp.size() &&
+           dir.compare(0, temp.size(), temp) == 0 &&
+           dir[temp.size()] == '\\';
+}
+
 inline std::string statusText(bool ipcAnswers, long long pid,
                               bool processRunning,
                               bool exeDirHasRunnerd) {
