@@ -66,6 +66,9 @@ int main() {
         CHECK(h.empty()); // bare @ ignored mid-typing
         auto i = picker_logic::parseFilter("@HP");
         CHECK(i.nodeTerms.size() == 1 && i.textTerms.empty());
+        auto c = picker_logic::parseFilter("pi +HP");
+        CHECK(c.createTerms.size() == 1 && c.createTerms[0] == "HP");
+        CHECK(c.textTerms.size() == 1 && c.textTerms[0] == "pi");
         auto j = picker_logic::parseFilter("hello world");
         CHECK(j.nodeTerms.empty() && j.textTerms.size() == 2);
     }

@@ -39,7 +39,7 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
     pickerEdit_->setPlaceholderText(
         mode == PickerNew ? "搜索要新建的智能体 / 终端…"
         : split           ? "搜索会话（分屏，@节点 过滤）…"
-                          : "搜索会话（@节点 过滤，如 pi @HP）…");
+                          : "搜索会话（@节点 过滤，+节点 新建，如 pi @HP / +HP pi）…");
     pickerEdit_->setClearButtonEnabled(true);
     layout->addWidget(pickerEdit_);
     // Step-2 cwd row, hidden until an agent/terminal is
@@ -245,6 +245,59 @@ void MainWindow::refreshPicker() {
     };
     int sessionCount = 0;
     bool firstNode = true;
+    // +node syntax (boss 2027-01-01): create rows for the
+    // named node(s) at the top of the K panel; text terms
+    // filter agent/terminal, e.g. "+HP pi", "cmd +HP".
+    if (!filter.createTerms.empty()) {
+        struct CreateRow { QString host, name, type, payload, label, icon; };
+        QVector<CreateRow> rows;
+        for (const QJsonObject &host : orderedHosts()) {
+            QString id = host["id"].toString();
+            QString name = host["name"].toString();
+            bool self = hostIsSelf(host);
+            if (self && id != "local") continue;
+            if (!(host["online"].toBool() || self)) continue;
+            if (!termsMatch(filter.createTerms, name)) continue;
+            if (!nodeOk(name)) continue;
+            for (const auto &d : agentsForHost(id))
+                rows.append({id, name, "agent", d.spec.runtime,
+                             d.spec.label, "bot.svg"});
+            rows.append({id, name, "terminal", "",
+                         QStringLiteral("主机默认 shell"),
+                         "terminal.svg"});
+            rows.append({id, name, "terminal", "cmd", "cmd",
+                         "terminal.svg"});
+        }
+        QVector<CreateRow> shown;
+        for (const auto &r : rows)
+            if (matches(r.label + " " + r.payload + " 新建 new"))
+                shown.append(r);
+        if (!shown.isEmpty()) {
+            auto *header = new QStandardItem(QStringLiteral("新建"));
+            header->setData("group", kPickerKindRole);
+            header->setData(true, kPickerOnlineRole);
+            header->setData(int(shown.size()), kPickerCountRole);
+            header->setData(true, kPickerFirstNodeRole);
+            header->setEditable(false);
+            pickerModel_->appendRow(header);
+            firstNode = false;
+            for (const auto &r : shown) {
+                auto *row = new QStandardItem(
+                    QIcon(tintedPixmap(r.icon.toUtf8().constData(),
+                                       uitheme::amber(), 36, 2.75)),
+                    r.label);
+                row->setData("new", kPickerKindRole);
+                row->setData(r.host, kPickerHostRole);
+                row->setData(r.payload, kPickerSessionRole);
+                row->setData(r.type, kPickerMissionRole);
+                row->setData(r.name, kPickerHintRole);
+                row->setToolTip(QStringLiteral("在 %1 新建 %2")
+                                    .arg(r.name, r.label));
+                row->setEditable(false);
+                pickerModel_->appendRow(row);
+            }
+        }
+    }
     auto addChatRow = [&](const ChatInfo &chat, const QString &nodeName,
                           const QString &hintOverride = QString(),
                           bool inOpenGroup = false) {
@@ -543,9 +596,20 @@ void MainWindow::refreshNewPicker() {
                  cur.data(kPickerMissionRole).toString() + "|" +
                  cur.data(kPickerAskRole).toString();
     pickerModel_->clear();
-    auto matches = [&query](const QString &hay) {
-        return query.isEmpty() ||
-               hay.contains(query, Qt::CaseInsensitive);
+    // +node / @node filter the node, text terms filter
+    // agent/terminal, any order (boss 2027-01-01).
+    picker_logic::Filter filter =
+        picker_logic::parseFilter(query.toStdString());
+    auto termsMatch = [](const std::vector<std::string> &terms,
+                         const QString &hay) {
+        for (const std::string &t : terms)
+            if (!hay.contains(QString::fromStdString(t),
+                              Qt::CaseInsensitive))
+                return false;
+        return true;
+    };
+    auto matches = [&](const QString &hay) {
+        return termsMatch(filter.textTerms, hay);
     };
     struct NewRow {
         QString type, payload, label, hint, icon;
@@ -557,7 +621,9 @@ void MainWindow::refreshNewPicker() {
         bool self = hostIsSelf(host);
         if (self && id != "local") continue; // no sessions there
         bool online = host["online"].toBool() || self;
-        bool nodeMatches = matches(name);
+        bool nodeOk = termsMatch(filter.nodeTerms, name) &&
+                      termsMatch(filter.createTerms, name);
+        bool nodeMatches = nodeOk && filter.textTerms.empty();
         QVector<NewRow> agents, terminals;
         for (const auto &d : agentsForHost(id))
             agents.append({"agent", d.spec.runtime, d.spec.label,
@@ -581,9 +647,9 @@ void MainWindow::refreshNewPicker() {
         auto keep = [&](const QVector<NewRow> &rows) {
             QVector<NewRow> out;
             for (const NewRow &r : rows)
-                if (nodeMatches ||
+                if (nodeOk && (nodeMatches ||
                     matches(r.label + " " + r.hint + " " + name +
-                            " 新建 new"))
+                            " 新建 new")))
                     out.append(r);
             return out;
         };

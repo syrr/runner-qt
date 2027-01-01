@@ -241,10 +241,12 @@ inline bool archivedRowsVisible(bool expanded, bool searching) {
 // terms filter session text. Order is free: "@HP pi" and
 // "pi @HP" are the same. A bare "@" is ignored (mid-typing).
 struct Filter {
-    std::vector<std::string> nodeTerms;
+    std::vector<std::string> nodeTerms;   // @node: filter node
+    std::vector<std::string> createTerms; // +node: create there
     std::vector<std::string> textTerms;
     bool empty() const {
-        return nodeTerms.empty() && textTerms.empty();
+        return nodeTerms.empty() && createTerms.empty() &&
+               textTerms.empty();
     }
 };
 inline Filter parseFilter(const std::string &query) {
@@ -255,6 +257,9 @@ inline Filter parseFilter(const std::string &query) {
         if (term[0] == '@') {
             if (term.size() > 1)
                 out.nodeTerms.push_back(term.substr(1));
+        } else if (term[0] == '+') {
+            if (term.size() > 1)
+                out.createTerms.push_back(term.substr(1));
         } else {
             out.textTerms.push_back(term);
         }

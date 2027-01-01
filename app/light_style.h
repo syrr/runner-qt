@@ -101,6 +101,8 @@ QComboBox::down-arrow {
 QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
 QDialog { background: #f8f8fa; }
+#settingsContent, #settingsContent QWidget { background: #fcfcfd; }
+#settingsBottomBar { background: #e6e8ec; border-top: 1px solid #d0d3da; }
 QLabel { background: transparent; }
 #newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
@@ -231,6 +233,10 @@ QComboBox::down-arrow {
 QComboBox QAbstractItemView { background: #3a3d45; border: 1px solid #5a5e68;
               selection-background-color: #4b4f59; selection-color: #dcdfe4; outline: none; }
 QDialog { background: #3a3d45; }
+#settingsContent, #settingsContent QWidget { background: #40434b; }
+#settingsContent QLineEdit, #settingsContent QComboBox, #settingsContent QSpinBox { background: #2f3239; }
+#settingsContent QTableWidget { background: #34373f; }
+#settingsBottomBar { background: #2b2e35; border-top: 1px solid #555861; }
 QLabel { background: transparent; }
 #newPopup { background: #3a3d45; border: 1px solid #555861; }
 #toast { background: #dcdfe4; color: #282c34; padding: 6px 14px; }

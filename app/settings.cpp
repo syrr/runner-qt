@@ -69,6 +69,7 @@ void MainWindow::openSettings(int page) {
     navLayout->setContentsMargins(0, 8, 0, 8);
     navLayout->setSpacing(0);
     auto *pages = new QStackedWidget(body);
+    pages->setObjectName("settingsContent");
     auto *navGroup = new QButtonGroup(nav);
     navGroup->setExclusive(true);
     // Official Runner shape: Remote access lives inside
@@ -630,16 +631,18 @@ void MainWindow::openSettings(int page) {
         auto *page = agentsContent;
         auto *v = agentsLayout;
         auto *detected = new QTableWidget(0, 4, page);
+        // Enable first, fixed width (boss 2027-01-01).
         detected->setHorizontalHeaderLabels(
-            {"智能体", "状态", "路径", "启用"});
+            {"启用", "智能体", "状态", "路径"});
         detected->horizontalHeader()->setSectionResizeMode(
-            0, QHeaderView::ResizeToContents);
+            0, QHeaderView::Fixed);
+        detected->setColumnWidth(0, 52);
         detected->horizontalHeader()->setSectionResizeMode(
             1, QHeaderView::ResizeToContents);
         detected->horizontalHeader()->setSectionResizeMode(
-            2, QHeaderView::Stretch);
+            2, QHeaderView::ResizeToContents);
         detected->horizontalHeader()->setSectionResizeMode(
-            3, QHeaderView::ResizeToContents);
+            3, QHeaderView::Stretch);
         detected->verticalHeader()->hide();
         detected->verticalHeader()->setDefaultSectionSize(28);
         detected->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -661,17 +664,17 @@ void MainWindow::openSettings(int page) {
             for (const auto &d : list) {
                 int r = detected->rowCount();
                 detected->insertRow(r);
-                detected->setItem(r, 0,
+                detected->setItem(r, 1,
                                   new QTableWidgetItem(d.spec.label));
                 auto *state = new QTableWidgetItem(
                     d.found() ? "已检测到" : "未找到");
                 state->setForeground(d.found()
                                          ? uitheme::statusGreen()
                                          : uitheme::muted());
-                detected->setItem(r, 1, state);
+                detected->setItem(r, 2, state);
                 auto *path = new QTableWidgetItem(d.path);
                 path->setToolTip(d.path);
-                detected->setItem(r, 2, path);
+                detected->setItem(r, 3, path);
                 auto *enable = new QCheckBox(detected);
                 enable->setChecked(d.enabled);
                 QString runtime = d.spec.runtime;
@@ -696,7 +699,7 @@ void MainWindow::openSettings(int page) {
                                     (*refreshDetected)();
                                 });
                         });
-                detected->setCellWidget(r, 3, enable);
+                detected->setCellWidget(r, 0, enable);
             }
         };
         // Async: a full discovery pass is thousands of stats
@@ -1108,6 +1111,7 @@ void MainWindow::openSettings(int page) {
     outer->addWidget(body, 1);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close,
                                          &dialog);
+    buttons->setObjectName("settingsBottomBar");
     buttons->setContentsMargins(12, 8, 12, 12);
     connect(buttons, &QDialogButtonBox::rejected, &dialog,
             &QDialog::accept);
