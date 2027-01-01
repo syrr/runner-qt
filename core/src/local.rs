@@ -352,10 +352,14 @@ pub fn background_work(agent: &Value) -> (u64, bool) {
 
 /// Diagnostic lines for background-work transitions: one line
 /// per session whose (lifecycle, activity, background_tasks,
-/// background) signature changed since `seen`, but only while
-/// the root activity is not already working or background
-/// work is present -- the idle-with-subagent case boss
-/// reproduces. Pure; caller writes lines to local-attach.log.
+/// background) signature changed since `seen`, including the
+/// first observation. The zero case must log too: boss's
+/// 2027-01-01 repro produced no line at all because a session
+/// already idle with background_tasks=0 at first sight was
+/// recorded in `seen` silently and, the signature never
+/// changing while the subagent ran, never logged -- exactly
+/// the evidence (pi emits no child records) the diagnostic
+/// exists to capture. Pure; caller writes to local-attach.log.
 pub fn bg_diag_lines(
     statuses: &Value,
     seen: &mut std::collections::HashMap<String, String>,
@@ -369,16 +373,11 @@ pub fn bg_diag_lines(
         let lifecycle = agent["lifecycle"].as_str().unwrap_or("");
         let sig = format!("{lifecycle}/{activity}/{tasks}/{background}");
         if seen.get(id) == Some(&sig) { continue; }
-        let interesting = activity != "working"
-            && (tasks > 0 || background
-                || seen.contains_key(id));
         seen.insert(id.clone(), sig);
-        if interesting {
-            lines.push(format!(
-                "bg-status session={id} lifecycle={lifecycle} \
-                 activity={activity} background_tasks={tasks} \
-                 background={background}"));
-        }
+        lines.push(format!(
+            "bg-status session={id} lifecycle={lifecycle} \
+             activity={activity} background_tasks={tasks} \
+             background={background}"));
     }
     lines
 }
@@ -2943,6 +2942,27 @@ mod tests {
         assert_eq!(s, "stopped");
         let (s, u, _) = map_status(None, "crashed");
         assert_eq!((s.as_str(), u), ("stopped", false));
+    }
+
+    #[test]
+    fn bg_diag_logs_first_idle_zero() {
+        // Regression: idle + background_tasks=0 at first sight
+        // must log (the pi-emits-nothing evidence), repeat
+        // snapshots must not, transitions must.
+        let mut seen = std::collections::HashMap::new();
+        let idle0 = json!({"s1":{"lifecycle":"running",
+            "observation":{"activity":"idle",
+                "program_status":{"background_tasks":0}}}});
+        let lines = bg_diag_lines(&idle0, &mut seen);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("background_tasks=0"), "{}", lines[0]);
+        assert!(bg_diag_lines(&idle0, &mut seen).is_empty());
+        let idle2 = json!({"s1":{"lifecycle":"running",
+            "observation":{"activity":"idle",
+                "program_status":{"background_tasks":2}}}});
+        let lines = bg_diag_lines(&idle2, &mut seen);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("background_tasks=2"), "{}", lines[0]);
     }
 
     #[test]
