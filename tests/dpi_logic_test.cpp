@@ -22,5 +22,16 @@ int main() {
     // 100% and invalid DPR pass through.
     assert(logicalLocalPoint({50, 60}, {10, 10}, 1.0).x == 40);
     assert(logicalLocalPoint({50, 60}, {10, 10}, 0).y == 50);
+    // Fake-cursor erase snap: cell x=77 w=8 at 150% has right
+    // edge 85*1.5=127.5 physical (half pixel -> residue line);
+    // snapped right must be 128/1.5, left 115/1.5 (77*1.5=115.5
+    // floors to 115). At 100% the rect is unchanged.
+    RectF s = snapOutward({77, 10, 8, 20}, 1.5);
+    assert(std::fabs(s.x - 115 / 1.5) < 1e-9);
+    assert(std::fabs(s.x + s.w - 128 / 1.5) < 1e-9);
+    assert(std::fabs(s.y - 15 / 1.5) < 1e-9);
+    assert(std::fabs(s.y + s.h - 45 / 1.5) < 1e-9);
+    RectF s1 = snapOutward({77, 10, 8, 20}, 1.0);
+    assert(s1.x == 77 && s1.y == 10 && s1.w == 8 && s1.h == 20);
     std::cout << "dpi_logic ok\n";
 }

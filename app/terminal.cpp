@@ -38,6 +38,7 @@
 
 #include "box_drawing.h"
 #include "cwd_logic.h"
+#include "dpi_logic.h"
 #include "emoji_fit_logic.h"
 #include "glyph_cache.h"
 #include "memory_guard_logic.h"
@@ -2223,18 +2224,31 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         noteDetectedFakeCursor(int(cursor.viewport_x),
                                int(cursor.viewport_y));
     const bool blinkOff = effectiveBlink && !blinkPhase;
+    // Erasing/replacing the fake-cursor inverse cell baked
+    // into the frame cache must cover its physical edge
+    // pixels fully: at 150% the logical cell edge can land
+    // on a half physical pixel and the two partial fills
+    // (inverse, then erase) double-blend into a 1px residue
+    // line beside the bar (boss 2027-01-01). Snap outward.
+    auto fillCellSnapped = [&](QRect cellRect, const QColor &c) {
+        const dpi_logic::RectF s = dpi_logic::snapOutward(
+            {double(cellRect.x()), double(cellRect.y()),
+             double(cellRect.width()), double(cellRect.height())},
+            dpr);
+        painter.fillRect(QRectF(s.x, s.y, s.w, s.h), c);
+    };
     if ((hasFocus() || isActiveWindow()) && !blinkOff &&
         cursorDecision.render == cursorstate::Render::Fake) {
         QRect cellRect = cellRectPx(cursorDecision.x,
                                     cursorDecision.y,
                                     cursorDecision.cols);
         if (userStyle != 0) {
-            painter.fillRect(cellRect, bg);
+            fillCellSnapped(cellRect, bg);
             drawPlainGlyph(cursorDecision.x, cursorDecision.y,
                            cellRect, fg);
             drawStyleCursor(cellRect);
         } else {
-            painter.fillRect(cellRect, cursorColor);
+            fillCellSnapped(cellRect, cursorColor);
             drawPlainGlyph(cursorDecision.x, cursorDecision.y,
                            cellRect, toQColor(pal.cursorAccent));
         }
@@ -2244,7 +2258,7 @@ void TerminalWidget::paintEvent(QPaintEvent *) {
         QRect cellRect = cellRectPx(cursorDecision.x,
                                     cursorDecision.y,
                                     cursorDecision.cols);
-        painter.fillRect(cellRect, bg);
+        fillCellSnapped(cellRect, bg);
         drawPlainGlyph(cursorDecision.x, cursorDecision.y,
                        cellRect, fg);
     }

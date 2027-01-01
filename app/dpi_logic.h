@@ -28,4 +28,24 @@ inline Point logicalLocalPoint(Point physical, Point windowTopLeftPhysical,
             static_cast<int>(std::lround((physical.y - windowTopLeftPhysical.y) / dpr))};
 }
 
+// Snap a logical rect outward to physical-pixel boundaries.
+// Erasing an app-drawn (inverse) fake-cursor cell that was
+// baked into the frame cache: at 150% the integer logical
+// cell edge lands on a half physical pixel, so the inverse
+// fill and the erase fill each cover that edge column only
+// partially and the double blend leaves a 1px dark residue
+// line beside the bar cursor (boss 2027-01-01, pi input,
+// appears probabilistically while moving the cursor -- only
+// columns whose edge is fractional). Filling the snapped
+// rect covers the edge column fully.
+struct RectF { double x, y, w, h; };
+inline RectF snapOutward(RectF r, double dpr) {
+    if (dpr <= 0) dpr = 1.0;
+    const double left = std::floor(r.x * dpr) / dpr;
+    const double top = std::floor(r.y * dpr) / dpr;
+    const double right = std::ceil((r.x + r.w) * dpr) / dpr;
+    const double bottom = std::ceil((r.y + r.h) * dpr) / dpr;
+    return {left, top, right - left, bottom - top};
+}
+
 } // namespace dpi_logic
