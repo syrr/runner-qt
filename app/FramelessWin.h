@@ -81,6 +81,7 @@
 #include <QWidget>
 
 #include "Theme.h"  // glyph strokes come from the token table
+#include "dpi_logic.h"
 
 namespace frameless
 {
@@ -203,8 +204,11 @@ inline bool nativeEvent(QWidget* window, const QByteArray& eventType,
         auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam);
         if (IsZoomed(msg->hwnd))
         {
-            const LONG frame = GetSystemMetrics(SM_CXSIZEFRAME)
-                + GetSystemMetrics(SM_CXPADDEDBORDER);
+            // Physical pixels here (NCCALCSIZE rect): metrics must
+            // be for this window's DPI, not the primary monitor's.
+            const UINT dpi = GetDpiForWindow(msg->hwnd);
+            const LONG frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             params->rgrc[0].left += frame;
             params->rgrc[0].top += frame;
             params->rgrc[0].right -= frame;
@@ -218,8 +222,17 @@ inline bool nativeEvent(QWidget* window, const QByteArray& eventType,
         // Hit-test the queried point (lParam), not the live cursor: real
         // mouse input passes the same coordinates, synthetic queries
         // (automation, accessibility) stay correct too.
-        const QPoint pos = window->mapFromGlobal(
-            QPoint(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)));
+        // lParam is physical pixels, Qt geometry logical: convert
+        // via the physical window origin / DPR (150% otherwise
+        // puts the right resize zone at ~66% width and misses
+        // the caption band - boss 2027-01-01).
+        RECT winRect{};
+        GetWindowRect(msg->hwnd, &winRect);
+        const dpi_logic::Point lp = dpi_logic::logicalLocalPoint(
+            {GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)},
+            {static_cast<int>(winRect.left), static_cast<int>(winRect.top)},
+            window->devicePixelRatioF());
+        const QPoint pos(lp.x, lp.y);
         // A scrollbar under the cursor wins over the edge resize zone
         // (user report 2026-12-10): the deck's 10px scrollbar sat inside
         // the 8px edge band, so 80% of its width drag-resized the WINDOW
