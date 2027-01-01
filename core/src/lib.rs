@@ -9,6 +9,10 @@
 //! own remote_* client under a strict allowlist. Hub account,
 //! sign-in (including 401s) and trust management therefore
 //! belong to the official Runner, never to this process.
+#[allow(dead_code)]
+pub mod daemon;
+#[allow(dead_code)]
+pub mod hub;
 mod local;
 pub use local::term;
 mod state;
