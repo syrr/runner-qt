@@ -382,6 +382,91 @@ pub fn bg_diag_lines(
     lines
 }
 
+
+/// qt-side workaround for upstream #1556 (boss 2027-01-01):
+/// pi-subagents emits OSC 7501 child records
+/// (app=pi-subagents, id=subagents/<run>) but runnerd's pi
+/// runtime only counts child records whose app matches the
+/// root app=pi, so background_tasks stays 0. The daemon does
+/// forward raw PTY output to attached subscribers, so qt can
+/// scan the output stream of an OPEN pane itself and lift
+/// idle -> working while a child record is active. Limits:
+/// only attached panes produce output (unopened sessions are
+/// invisible), and records emitted before attach are not in
+/// the snapshot, so a subagent already running when the tab
+/// opens is missed until its next state change. Pure scanner;
+/// `tail` carries a split sequence across output chunks.
+/// Returns true when the active set changed.
+pub fn scan_subagent_osc(
+    data: &[u8],
+    tail: &mut Vec<u8>,
+    active: &mut HashSet<String>,
+) -> bool {
+    let mut buf = std::mem::take(tail);
+    buf.extend_from_slice(data);
+    let mut changed = false;
+    let mut i = 0;
+    while i + 7 <= buf.len() {
+        if &buf[i..i + 7] != b"\x1b]7501;" {
+            i += 1;
+            continue;
+        }
+        // Find terminator: BEL or ST (ESC \).
+        let start = i + 7;
+        let mut end = None;
+        let mut j = start;
+        while j < buf.len() && j - start <= 512 {
+            if buf[j] == 0x07 {
+                end = Some((j, j + 1));
+                break;
+            }
+            if buf[j] == 0x1b && j + 1 < buf.len() && buf[j + 1] == b'\\' {
+                end = Some((j, j + 2));
+                break;
+            }
+            j += 1;
+        }
+        let Some((body_end, next)) = end else {
+            // Incomplete sequence: keep from ESC as tail
+            // (capped; an over-long body is dropped).
+            if buf.len() - i <= 512 {
+                *tail = buf[i..].to_vec();
+            }
+            return changed;
+        };
+        let body = String::from_utf8_lossy(&buf[start..body_end]);
+        let mut app = "";
+        let mut id = "";
+        let mut state = "";
+        for field in body.split(':') {
+            if let Some((k, v)) = field.split_once('=') {
+                match k {
+                    "app" => app = v,
+                    "id" => id = v,
+                    "state" => state = v,
+                    _ => {}
+                }
+            }
+        }
+        if app == "pi-subagents" && id.starts_with("subagents/") {
+            changed |= match state {
+                "working" | "blocked" => active.insert(id.to_string()),
+                _ => active.remove(id),
+            };
+        }
+        i = next;
+    }
+    // Keep a possible split prefix of the marker as tail.
+    let keep = (0..7.min(buf.len()))
+        .rev()
+        .find(|&n| n == 0 || buf.ends_with(&b"\x1b]7501;"[..n]))
+        .unwrap_or(0);
+    if keep > 0 {
+        *tail = buf[buf.len() - keep..].to_vec();
+    }
+    changed
+}
+
 /// Map daemon AgentStatus JSON to the Qt status vocabulary
 /// (needsYou / working / starting / idle / stopped / error).
 pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool, i64) {
@@ -891,6 +976,8 @@ struct Attach {
     snapshot_meta: Option<Value>,
     snapshot_buf: Vec<u8>,
     output_buf: Vec<u8>,
+    /// Split OSC 7501 sequence tail for scan_subagent_osc.
+    osc_tail: Vec<u8>,
 }
 
 /// Overview refresh gate (#7): at most one round in flight;
@@ -956,6 +1043,10 @@ struct Session {
     /// Last bg-status diagnostic signature per session
     /// (transition-only logging, #1556 verification).
     bg_diag_seen: HashMap<String, String>,
+    /// Active pi-subagents child ids scanned from attached
+    /// panes' raw output, per local session (#1556 qt
+    /// workaround; cleared on detach/close, see scanner doc).
+    scanned_subagents: HashMap<String, HashSet<String>>,
     latest_mission_snapshots: Vec<Value>,
     latest_archived: Value,
     session_kinds: HashMap<String, String>,
@@ -987,6 +1078,7 @@ impl Session {
             latest_entries: json!([]),
             latest_statuses: json!({}),
             bg_diag_seen: HashMap::new(),
+            scanned_subagents: HashMap::new(),
             latest_mission_snapshots: Vec::new(),
             latest_archived: json!([]),
             session_kinds: HashMap::new(),
@@ -1178,9 +1270,22 @@ impl Session {
             && self.mission_queue.is_empty()
             && self.mission_in_flight == 0 {
             self.overview_parts = 0;
+            // #1556 qt workaround: scanned pi-subagents
+            // children count as background_tasks (runnerd
+            // filters them out by app, see scan_subagent_osc).
+            let mut statuses = self.latest_statuses.clone();
+            for (session, ids) in &self.scanned_subagents {
+                if ids.is_empty() { continue; }
+                if let Some(agent) = statuses.get_mut(session) {
+                    let cur = background_work(agent).0;
+                    agent["observation"]["program_status"]
+                        ["background_tasks"] =
+                        json!(cur.max(ids.len() as u64));
+                }
+            }
             let overview = synthesize_overview(
                 &self.latest_projects, &self.latest_entries,
-                &self.latest_statuses, &self.latest_mission_snapshots,
+                &statuses, &self.latest_mission_snapshots,
                 &self.latest_archived);
             crate::emit(json!({"event":"overview","host":LOCAL_HOST,"overview":overview}));
             if self.overview_gate.finish() {
@@ -1281,6 +1386,7 @@ impl Session {
             snapshot_meta: None,
             snapshot_buf: Vec::new(),
             output_buf: Vec::new(),
+            osc_tail: Vec::new(),
         });
         self.attach_by_session.insert(key.clone(), id);
         diag(&format!("attach host={host} session={session} id={id} cols={cols} rows={rows}"));
@@ -1334,6 +1440,11 @@ impl Session {
     }
 
     fn detach(&mut self, host: &str, session: &str) {
+        if host == LOCAL_HOST {
+            // No output stream while detached: scanned state
+            // would go stale, drop it (scanner doc limits).
+            self.scanned_subagents.remove(session);
+        }
         if let Some(id) = self.attach_by_session
             .remove(&attach_key(host, session)) {
             self.attaches.remove(&id);
@@ -1887,10 +1998,27 @@ impl Session {
                     attach.output_buf.extend_from_slice(bin.0);
                     if last {
                         let data = B64.encode(&attach.output_buf);
+                        let mut subagent_changed = false;
+                        if attach.host == LOCAL_HOST {
+                            let session = attach.session.clone();
+                            let active = self.scanned_subagents
+                                .entry(session.clone()).or_default();
+                            subagent_changed = scan_subagent_osc(
+                                &attach.output_buf,
+                                &mut attach.osc_tail, active);
+                            if subagent_changed {
+                                diag(&format!(
+                                    "subagent-osc session={session} active={}",
+                                    active.len()));
+                            }
+                        }
                         attach.output_buf.clear();
                         crate::emit(json!({"event":"output",
                             "host":attach.host.clone(),
                             "session":attach.session.clone(),"seq":seq,"data":data}));
+                        if subagent_changed {
+                            self.request_overview();
+                        }
                     }
                 }
             }
@@ -1929,6 +2057,9 @@ impl Session {
                     self.attach_by_session.remove(
                         &attach_key(&attach.host, &attach.session));
                     let is_local = attach.host == LOCAL_HOST;
+                    if is_local {
+                        self.scanned_subagents.remove(&attach.session);
+                    }
                     crate::emit(json!({"event":"closed",
                         "host":attach.host,
                         "session":attach.session,"reason":"会话已停止"}));
@@ -2963,6 +3094,32 @@ mod tests {
         let lines = bg_diag_lines(&idle2, &mut seen);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("background_tasks=2"), "{}", lines[0]);
+    }
+
+
+    #[test]
+    fn subagent_osc_scan() {
+        let mut tail = Vec::new();
+        let mut active = HashSet::new();
+        // Root pi record and foreign app: ignored.
+        assert!(!scan_subagent_osc(
+            b"\x1b]7501;state=idle:app=pi\x1b\\", &mut tail, &mut active));
+        // Child working (BEL terminator), split across chunks.
+        assert!(!scan_subagent_osc(
+            b"text\x1b]7501;state=working:app=pi-sub", &mut tail, &mut active));
+        assert!(scan_subagent_osc(
+            b"agents:id=subagents/abc123\x07more", &mut tail, &mut active));
+        assert_eq!(active.len(), 1);
+        // Repeat working: no change. Blocked still active.
+        assert!(!scan_subagent_osc(
+            b"\x1b]7501;state=blocked:app=pi-subagents:id=subagents/abc123\x1b\\",
+            &mut tail, &mut active));
+        assert_eq!(active.len(), 1);
+        // Done removes.
+        assert!(scan_subagent_osc(
+            b"\x1b]7501;state=done:app=pi-subagents:id=subagents/abc123\x1b\\",
+            &mut tail, &mut active));
+        assert!(active.is_empty());
     }
 
     #[test]
