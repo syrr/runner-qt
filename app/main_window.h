@@ -1506,7 +1506,7 @@ private:
     // tab/pane only detaches. Layout persists in QSettings
     // (tabs/layout) and restores on startup; panes whose session
     // vanished are pruned when their host's overview arrives.
-    // Shortcuts (Ctrl+Tab cycle, Alt+F close tab, split right/
+    // Shortcuts (Ctrl+Tab cycle, Alt+W close tab, split right/
     // down with a session chooser, Ctrl+Shift+W
     // close pane, Ctrl+Shift+[ / ] pane focus, Alt/Ctrl+1..9 jump)
     // are dispatched in handleShortcut above.
@@ -1522,12 +1522,12 @@ private:
     // (plain Ctrl+letter included: Ctrl+C/D/L/P, Ctrl+[, ...)
     // passes through untouched and reaches the terminal encoder.
     // Reserved set: Ctrl+Shift+P/H, Ctrl+,, Ctrl+Tab /
-    // Ctrl+Shift+Tab, Alt+F, Ctrl+Shift+W, Ctrl+Shift+\ / - /
+    // Ctrl+Shift+Tab, Alt+W, Ctrl+Shift+W, Ctrl+Shift+\ / - /
     // [ / ], Ctrl+Shift+F, Alt/Ctrl+1..9. (Ctrl+B/W/F are NOT
     // reserved: they reach the terminal, e.g. tmux prefix,
     // readline delete-word / forward-char.) In an editable
     // text field only the global ones (palette/host/settings)
-    // fire, so Alt+F in the find bar still edits text;
+    // fire, so Alt+W in the find bar still edits text;
     // a modal dialog (Settings, PIN, ...) disables them all.
     // The full list is documented in Settings -> 关于.
     // includeHidden keeps the delegate self row for the

@@ -766,7 +766,7 @@ void MainWindow::onTabContextMenu(int index, const QPoint &global) {
         addDeferredAction(menu, "取消分屏（保留聚焦分屏）",
                        [this, index] { unsplitTab(index); });
     menu.addSeparator();
-    addDeferredAction(menu, "关闭标签\tAlt+F",
+    addDeferredAction(menu, "关闭标签\tAlt+W",
                    [this, index] { closeTab(index); });
     if (tabPages_.size() > 1)
         addDeferredAction(menu, "关闭其他标签",

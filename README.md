@@ -478,9 +478,9 @@ Working (pending device verification on Windows):
 - Session tabs + split view: clicking a session in the picker
   opens/focuses its tab (one pane per session window-wide); tabs
   show status dot + chat name + node name, close via × /
-  middle-click / Alt+F (detach only, the session keeps running;
-  Ctrl+W passes through to the VT for delete-word — Alt+F is
-  readline forward-word, reserved knowingly),
+  middle-click / Alt+W (detach only, the session keeps running;
+  Ctrl+W passes through to the VT for delete-word — Alt+W
+  reserved knowingly for close-tab),
   drag to reorder, Ctrl+Tab / Ctrl+Shift+Tab cycle. Each tab can
   split into two panes side by side or stacked (tab/picker
   context menu, Ctrl+Shift+\ / Ctrl+Shift+- with a session
@@ -604,10 +604,11 @@ Light theme after upstream Runner Light. Shortcuts:
 `Alt+1`..`Alt+9` / `Ctrl+1`..`Ctrl+9` jump to tab by index, `Ctrl+,` opens
 settings (UI/terminal font, notifications, account/nodes,
 custom agent presets/terminals, persisted); `Ctrl+Tab` /
-`Ctrl+Shift+Tab` cycle session tabs, `Alt+F` closes the tab,
+`Ctrl+Shift+Tab` cycle session tabs, `Alt+W` closes the tab,
 `Ctrl+Shift+Z` restores the most recently closed tab (repeat to walk
 back through close history, splits included; in-memory only),
-`Ctrl+Shift+X` stops the focused session (with confirmation) and
+`Ctrl+Shift+X` stops the focused session (with confirmation,
+removing its tab; the session is kept) and
 `Ctrl+Shift+R` resumes it when stopped (official Runner parity),
 `Ctrl+Shift+\` / `Ctrl+Shift+-` split right/down,
 `Ctrl+Shift+W` closes the focused pane, `Ctrl+Shift+[` /
@@ -628,9 +629,9 @@ tab/split layout persist across restarts.
 | Ctrl+Shift+H | 切换节点（本机 → 在线已配对 → 在线未配对 → 离线） |
 | Alt+1…9 / Ctrl+1…9 | 跳到第 1…9 个标签（按标签顺序，9 是第九个） |
 | Ctrl+Tab / Ctrl+Shift+Tab | 下一个 / 上一个标签 |
-| Alt+F | 关闭当前标签（仅分离，不结束会话） |
+| Alt+W | 关闭当前标签（仅分离，不结束会话） |
 | Ctrl+Shift+Z | 恢复最近关闭的标签（连按逐个恢复，含分屏；仅本次运行内） |
-| Ctrl+Shift+X | 停止当前会话（与官方 Runner 一致；停止前确认） |
+| Ctrl+Shift+X | 停止当前会话并关闭其标签（与官方 Runner 一致；停止前确认，会话保留） |
 | Ctrl+Shift+R | 恢复当前会话（已停止时；与官方 Runner 一致） |
 | Ctrl+Shift+\\ | 向右分屏（选择会话） |
 | Ctrl+Shift+- | 向下分屏（选择会话） |

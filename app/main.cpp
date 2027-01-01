@@ -54,7 +54,7 @@ MainWindow::MainWindow() {
     auto *emptyHint = new QLabel(
         "Ctrl+Shift+K 切换会话 · Ctrl+N / + 新建会话\n"
         "Ctrl+Shift+P 命令面板 · Ctrl+Shift+H 切换节点 · "
-        "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+F 关闭标签 · "
+        "Alt+1…9 / Ctrl+1…9 跳标签 · Alt+W 关闭标签 · "
         "Ctrl+Shift+Z 恢复关闭标签\n"
         "Ctrl+Shift+\\ 向右分屏 · Ctrl+Shift+- 向下分屏",
         empty);
@@ -2889,21 +2889,21 @@ QString MainWindow::statusLabel(const QString &status, bool unread) {
 
 MainWindow::Shortcut MainWindow::classifyShortcut(QKeyEvent *key) const {
     Qt::KeyboardModifiers mods = key->modifiers();
-    // Alt+1..9 jumps tabs and Alt+F closes the tab (boss
+    // Alt+1..9 jumps tabs and Alt+W closes the tab (boss
     // ruling, so Ctrl+W returns to the VT for delete-word;
-    // Alt+F is readline forward-word, reserved knowingly).
+    // Alt+W reserved knowingly for close-tab.)
     // Alt alone only: Ctrl+Alt is AltGr on Windows and must
     // reach the terminal/IME untouched, Alt+Shift+digit
     // types symbols, and every other Alt combo (Alt+Enter
     // follow-up in pi, other Alt+letter) still passes
-    // through. Only Alt+digit and Alt+F are reserved.
+    // through. Only Alt+digit and Alt+W are reserved.
     if ((mods & Qt::AltModifier) &&
         !(mods & (Qt::ControlModifier | Qt::MetaModifier |
                   Qt::ShiftModifier))) {
         if (key->key() >= Qt::Key_1 && key->key() <= Qt::Key_9)
             return Shortcut(ShortcutJumpTab +
                             (key->key() - Qt::Key_1) + 1);
-        if (key->key() == Qt::Key_F) return ShortcutCloseTab;
+        if (key->key() == Qt::Key_W) return ShortcutCloseTab;
     }
     if (!(mods & Qt::ControlModifier)) return ShortcutNone;
     // AltGr arrives as Ctrl+Alt on Windows: never steal it.
@@ -4000,8 +4000,16 @@ void MainWindow::restartSession(const ChatInfo &chat) {
 
 void MainWindow::stopSession(const ChatInfo &chat) {
     if (!ensureConnected(chat.host)) return;
+    // Boss 2027-01-01: stopping removes the tab item (the
+    // session itself is kept and can be reopened/resumed
+    // from the session list; Ctrl+Shift+Z restores the tab).
+    // In a split only this pane is removed.
+    const bool hadPane =
+        paneFor(chat.host, chat.session) != nullptr;
     QString text = "停止「" + chat.title +
-                   "」？当前运行将被终止；会话保留，可之后恢复。";
+                   "」？当前运行将被终止" +
+                   (hadPane ? "，并关闭其标签" : "") +
+                   "；会话保留，可之后恢复。";
     if (chat.isMissionMember())
         text += "\n这是 Mission「" + chat.missionTitle +
                 "」的成员，停止可能影响该 Mission。";
@@ -4010,6 +4018,12 @@ void MainWindow::stopSession(const ChatInfo &chat) {
         return;
     sendCommand({{"cmd", "stopSession"}, {"host", chat.host},
                  {"session", chat.session}});
+    // Re-lookup: the confirmation modal pumps events and
+    // an overview prune may have removed the pane meanwhile.
+    if (SessionPane *pane = paneFor(chat.host, chat.session)) {
+        recordClosedPane(pane);
+        closePane(pane);
+    }
 }
 
 void MainWindow::resumeSession(const ChatInfo &chat) {

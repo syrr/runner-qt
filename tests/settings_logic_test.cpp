@@ -127,9 +127,12 @@ int main() {
         // form; stop/resume hint only on the focused chat.
         CHECK(code.find("停止会话…\\tCtrl+Shift+X") != std::string::npos);
         CHECK(code.find("恢复会话\\tCtrl+Shift+R") != std::string::npos);
-        CHECK(code.find("关闭标签\\tAlt+F") != std::string::npos);
-        CHECK(code.find("(Alt+F)") == std::string::npos);
+        CHECK(code.find("关闭标签\\tAlt+W") != std::string::npos);
+        CHECK(code.find("(Alt+W)") == std::string::npos);
         CHECK(code.find("(Ctrl+Shift+Z)") == std::string::npos);
+        // Close-tab default Alt+W, stop removes tab (2027-01-01).
+        CHECK(code.find("Alt+F") == std::string::npos);
+        CHECK(code.find("并关闭其标签") != std::string::npos);
     }
 #endif
     // Account user/login status (boss 2026-12-31).

@@ -37,7 +37,7 @@ int main() {
     CHECK(!shortcut_logic::conflict("newShellTerminal", "Alt+A",
                                     custom).empty());
     // Built-ins conflict, including generated digit jumps.
-    CHECK(!shortcut_logic::conflict("newAgent", "Alt+F",
+    CHECK(!shortcut_logic::conflict("newAgent", "Alt+W",
                                     custom).empty());
     CHECK(!shortcut_logic::conflict("newAgent", "Ctrl+Shift+P",
                                     custom).empty());

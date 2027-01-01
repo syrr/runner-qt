@@ -33,7 +33,7 @@ inline std::vector<std::string> reserved() {
         "Ctrl+Shift+W", "Ctrl+Shift+Z", "Ctrl+Shift+X", "Ctrl+Shift+R",
         "Ctrl+Shift+F", "Ctrl+Shift+A",
         "Ctrl+Shift+C", "Ctrl+C", "Ctrl+Shift+V", "Ctrl+V", "Ctrl+,",
-        "Ctrl+Tab", "Ctrl+Shift+Tab", "Alt+F",
+        "Ctrl+Tab", "Ctrl+Shift+Tab", "Alt+W",
         "Ctrl+Shift+\\", "Ctrl+Shift+-",
         "Ctrl+Shift+[", "Ctrl+Shift+]",
     };
