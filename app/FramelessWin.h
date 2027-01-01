@@ -371,8 +371,12 @@ public:
         auto* root = new QVBoxLayout(this);
         root->setContentsMargins(0, 0, 0, 0);
         root->setSpacing(0);
-        if (needsWin7FrameWorkaround())
-            root->setContentsMargins(1, 1, 1, 1);  // outline band
+#ifdef _WIN32
+        // 1px brand-amber border, matching the main window frame
+        // (#d97706); paintEvent draws it into this reserved band.
+        root->setContentsMargins(1, 1, 1, 1);
+        m_outlineColor = QColor(0xd9, 0x77, 0x06);
+#endif
 
         m_titleBar = new QWidget(this);
         m_titleBar->setObjectName(QStringLiteral("framelessTitleBar"));
@@ -525,7 +529,7 @@ protected:
     {
         QDialog::paintEvent(event);
 #ifdef _WIN32
-        if (needsWin7FrameWorkaround() && m_outlineColor.isValid()) {
+        if (m_outlineColor.isValid()) {
             QPainter painter(this);
             painter.setPen(m_outlineColor);
             painter.drawRect(QRect(0, 0, width() - 1, height() - 1));
