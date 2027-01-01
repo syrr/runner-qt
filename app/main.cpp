@@ -296,8 +296,14 @@ void MainWindow::refreshAfterDpiChange() {
 
 QVector<agent_discovery::Detected> MainWindow::agentsForHost(const QString &host) {
     bool local = host == "local" || host == selfId_;
-    return agent_discovery::offered(agent_discovery::discover(),
-                                    local);
+    // Remote: intersect with the host catalog's available+
+    // enabled runtimes when known (boss 2027-01-01: picker
+    // listed every agent). Unknown catalog keeps fallback.
+    auto it = local ? hostCatalogAgents_.constEnd()
+                    : hostCatalogAgents_.constFind(host);
+    return agent_discovery::offered(
+        agent_discovery::discover(), local,
+        it == hostCatalogAgents_.constEnd() ? nullptr : &it.value());
 }
 
 void MainWindow::showToast(const QString &text) {
@@ -348,6 +354,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         }
         if (remoteError_.isEmpty()) remoteErrorShown_.clear();
         onNodes(ev);
+    } else if (type == "hostCatalog") {
+        QSet<QString> allowed;
+        for (const auto &v : ev["runtimes"].toArray()) {
+            QJsonObject r = v.toObject();
+            if (r["available"].toBool() && r["enabled"].toBool(true))
+                allowed.insert(r["name"].toString());
+        }
+        hostCatalogAgents_[host] = allowed;
+        if (picker_ && picker_->isVisible()) refreshPicker();
     } else if (type == "hostState") {
         hostStates_[host] = ev["state"].toString();
         hostMessages_[host] = ev["message"].toString();
@@ -2136,9 +2151,18 @@ void MainWindow::onNodes(const QJsonObject &ev) {
         // follow it as a remote (second overview/notification
         // source). With 本机 off it may connect as remote.
         if (host["online"].toBool() && paired.contains(id) &&
-            (!isSelf || !localEnabled_))
+            (!isSelf || !localEnabled_)) {
             sendCommand({{"cmd", "connect"}, {"host", id},
                          {"name", host["name"].toString()}});
+            // Host catalog for picker narrowing, at most
+            // once a minute per host (nodes events repeat).
+            qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - hostCatalogFetchedAt_.value(id, 0) > 60000) {
+                hostCatalogFetchedAt_[id] = now;
+                sendCommand({{"cmd", "fetchCatalog"},
+                             {"host", id}});
+            }
+        }
     }
     // Legacy tabs saved under the self-node id retarget to
     // 本机 (unless that session already has a local pane, in

@@ -1426,6 +1426,35 @@ impl Session {
                             self.request_delegate_nodes();
                             self.delegate_connect(&host);
                         }
+                        "catalog" => {
+                            // RemoteResult {result: Catalog};
+                            // older shapes may carry runtimes
+                            // directly. Only name/available/
+                            // enabled cross to Qt (enabled
+                            // absent = true, older hosts).
+                            let runtimes = value["result"]["runtimes"]
+                                .as_array()
+                                .or_else(|| value["runtimes"].as_array());
+                            if let Some(runtimes) = runtimes {
+                                let list: Vec<Value> = runtimes
+                                    .iter()
+                                    .filter_map(|r| {
+                                        let name = r["name"].as_str()?;
+                                        Some(json!({
+                                            "name": name,
+                                            "available": r["available"]
+                                                .as_bool().unwrap_or(false),
+                                            "enabled": r["enabled"]
+                                                .as_bool().unwrap_or(true),
+                                        }))
+                                    })
+                                    .collect();
+                                crate::emit(json!({
+                                    "event": "hostCatalog",
+                                    "host": host,
+                                    "runtimes": list}));
+                            }
+                        }
                         _ => {}
                     }
                     return Ok(());
@@ -1524,7 +1553,10 @@ impl Session {
                             emit_error_host("", "nodes", &text);
                         }
                     } else if tag != "appVersion"
-                        && tag != "autoTakeControl" {
+                        && tag != "autoTakeControl"
+                        // Catalog is best-effort picker narrowing;
+                        // failure keeps the fallback list silently.
+                        && tag != "delegate:catalog" {
                         emit_error_host_session(&host, &tag, &session,
                             err["message"].as_str().unwrap_or("本地 Runner 请求失败"));
                     }
@@ -1891,6 +1923,17 @@ impl Session {
         let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
         match cmd["cmd"].as_str().unwrap_or("") {
             "connect" => self.delegate_connect(host),
+            // Host catalog (runtimes available/enabled) so the
+            // new-session picker lists only agents the host
+            // actually offers, like the official picker
+            // (boss 2027-01-01: every agent was listed).
+            "fetchCatalog" => {
+                let _ = self.request_host(
+                    "remote_request",
+                    json!({"computer": host, "request":
+                        {"type": "catalog", "id": 0}}),
+                    "delegate:catalog", host);
+            }
             "pair" => {
                 // PIN use only; opening a pairing window /
                 // setting a PIN stays in the official Runner.

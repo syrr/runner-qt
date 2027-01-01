@@ -7,10 +7,10 @@
 // ~/.bun/bin, ~/.cargo/bin, Scoop/Chocolatey shims, ~/.<agent>/bin).
 //
 // Scope honesty: discovery describes the local machine. It is exact
-// for the local node / self host; for a remote node the delegate
-// protocol carries no installed-runtime list, so the picker keeps
-// every enabled agent for remote nodes (the host rejects what it
-// does not have) and only filters by the user's disabled set.
+// for the local node / self host; for a remote node the picker
+// intersects the user's disabled set with the host catalog's
+// available+enabled runtimes (fetched via delegate catalog;
+// boss 2027-01-01: new-session picker listed every agent).
 // Settings shows the detected path / not-found state per agent and
 // an enable toggle (official disabled_agents semantics: disabled
 // agents stay configured but leave every picker).
@@ -175,14 +175,23 @@ inline int detectedRank(const Detected &d) {
     return d.enabled ? 0 : 1;
 }
 // Agents offered for new sessions: enabled ones; the local node
-// additionally requires local detection (exact for this machine),
-// remote nodes keep every enabled agent (no installed list in the
-// protocol; the host rejects what it does not have). Pure, tested.
+// additionally requires local detection (exact for this machine).
+// Remote nodes: the host catalog (companion `catalog` action,
+// runtimes[].available/enabled -- official picker hides
+// host-disabled and unavailable agents) narrows the list when
+// known; unknown catalog (offline / older host) keeps every
+// locally-enabled agent as fallback. Pure, tested.
 inline QVector<Detected> offered(const QVector<Detected> &list,
-                                 bool local) {
+                                 bool local,
+                                 const QSet<QString> *hostAllowed =
+                                     nullptr) {
     QVector<Detected> out;
-    for (const auto &d : list)
-        if (d.enabled && (!local || d.found())) out.append(d);
+    for (const auto &d : list) {
+        if (!d.enabled || (local && !d.found())) continue;
+        if (hostAllowed && !hostAllowed->contains(d.spec.runtime))
+            continue;
+        out.append(d);
+    }
     return out;
 }
 inline void sortDetected(QVector<Detected> &list) {

@@ -121,6 +121,18 @@ int main(int argc, char **argv) {
         all[0].enabled = false;
         CHECK(runtimes(agent_discovery::offered(all, false)) ==
               QStringList({"pi"}));
+        // Host catalog narrowing (boss 2027-01-01): remote
+        // picker shows only host available+enabled runtimes;
+        // empty known catalog shows none, unknown keeps all
+        // locally-enabled.
+        all[0].enabled = true;
+        QSet<QString> hostAllowed{"pi"};
+        CHECK(runtimes(agent_discovery::offered(
+                  all, false, &hostAllowed)) ==
+              QStringList({"pi"}));
+        QSet<QString> none;
+        CHECK(agent_discovery::offered(all, false, &none)
+                  .isEmpty());
     }
     // Enable/disable persists (agents/disabled) and round-trips.
     {

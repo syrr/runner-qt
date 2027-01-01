@@ -986,6 +986,11 @@ private:
     std::function<void()> rebuildDirectTable_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
+    // Host catalog runtimes the host offers (available &&
+    // enabled), per remote host; absent = unknown, picker
+    // falls back to locally-enabled agents.
+    QMap<QString, QSet<QString>> hostCatalogAgents_;
+    QMap<QString, qint64> hostCatalogFetchedAt_;
     QMap<QString, QVector<ChatInfo>> chatsByHost_;
     // Mission visibility (Overview.missions) + archived direct
     // sessions (local daemon only) + per-host terminal palette
