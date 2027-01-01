@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "runner-qt-core"
-version = "0.23.54"
+version = "0.23.55"
 dependencies = [
  "base64",
  "cc",
