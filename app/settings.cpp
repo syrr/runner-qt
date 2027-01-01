@@ -1155,6 +1155,16 @@ void MainWindow::openSettings(int page) {
     if (!okAgents || !okTerminals)
         showError("自定义定义保存失败，重启后可能丢失。");
     if (SessionPane *pane = focusedPane()) pane->term->setFocus();
+    // Download may have finished behind this modal dialog
+    // (boss 2027-01-01): land on the top banner with its
+    // 「重启更新」 button instead of requiring a trip back
+    // into Settings → 关于.
+    if (!settingsRestartRequested_ && updateDownloaded() &&
+        update_logic::showDownloadedBanner(
+            updateDismissedThisDownload_)) {
+        refreshUpdateUi();
+        if (updateBanner_) updateBanner_->show();
+    }
     if (settingsRestartRequested_) {
         settingsRestartRequested_ = false;
         downloadOrRestartUpdate();

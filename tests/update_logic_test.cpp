@@ -126,6 +126,11 @@ int main() {
           UpdatePhase::Downloaded);
     CHECK(updatePhase(false, false, true) == UpdatePhase::None);
 
+    // Downloaded banner: shown on completion / Settings close
+    // unless 忽略此版本 was clicked during this download.
+    CHECK(showDownloadedBanner(false));
+    CHECK(!showDownloadedBanner(true));
+
     if (failures == 0) std::printf("update_logic_test: all ok\n");
     return failures ? 1 : 0;
 }

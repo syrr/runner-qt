@@ -1762,6 +1762,7 @@ void MainWindow::downloadOrRestartUpdate() {
     }
     downloading_ = true;
     downloadCancelled_ = false;
+    updateDismissedThisDownload_ = false;
     downloadPercent_ = -1;
     downloadStatusText_ = "准备下载 v" + update_.version + "…";
     refreshUpdateUi();
@@ -2008,18 +2009,22 @@ void MainWindow::verifyDownloadedZip(int attempt) {
     downloadedVersion_ = update_.version;
     downloadStatusText_.clear();
     refreshUpdateUi();
-    // Boss 2026-12-28: no completion dialog — the 「重启」
-    // button in Settings → 关于 (and 重启更新 on the banner)
-    // is the explicit apply step.
-    bool dismissed = QSettings()
-                         .value("update/dismissedVersion")
-                         .toString() == update_.version;
-    if (updateBanner_ && !dismissed) updateBanner_->show();
+    // Boss 2026-12-28: no completion dialog — explicit apply
+    // step only. Boss 2027-01-01: that step is the top banner
+    // with its 「重启更新」 button (like 接管尺寸), not only
+    // Settings → 关于 — closing Settings mid-download still
+    // lands on the banner when the download finishes. A
+    // dismissal from before a manual check does not suppress
+    // it; 忽略此版本 during this download does.
+    bool showBanner = update_logic::showDownloadedBanner(
+        updateDismissedThisDownload_);
+    if (updateBanner_ && showBanner) updateBanner_->show();
     if (!settingsUpdateStatus_)
         showToast("新版本 v" + update_.version + " 已下载，" +
-                  (dismissed
-                       ? "在设置 → 关于点「重启」更新"
-                       : "点顶部横幅或设置 → 关于的「重启」更新"));
+                  (showBanner
+                       ? "点顶部横幅「重启更新」或设置 → 关于的"
+                         "「重启」更新"
+                       : "在设置 → 关于点「重启」更新"));
 }
 
 void MainWindow::extractAndApply() {

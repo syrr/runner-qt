@@ -249,4 +249,16 @@ inline UpdatePhase updatePhase(bool available, bool downloading,
     return UpdatePhase::None;
 }
 
+// Download-finished prompt (boss 2027-01-01): like the
+// viewport 接管尺寸 banner, the top banner with its
+// 「重启更新」 button is the restart prompt — not only the
+// Settings → 关于 button. Show it on completion (and again
+// when Settings closes over it) even if this version was
+// dismissed before a manual check overrode that dismissal;
+// only an explicit 忽略此版本 during this download, or
+// after it finished, keeps it hidden.
+inline bool showDownloadedBanner(bool dismissedThisDownload) {
+    return !dismissedThisDownload;
+}
+
 } // namespace update_logic

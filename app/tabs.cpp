@@ -133,6 +133,9 @@ void MainWindow::buildTitleBar(QWidget *center) {
     connect(bannerDismiss, &QPushButton::clicked, this, [this] {
         saveSettingChecked("update/dismissedVersion",
                            update_.version);
+        // Respect this dismissal for the in-flight/finished
+        // download too: completion must not re-show the banner.
+        updateDismissedThisDownload_ = true;
         updateBanner_->hide();
     });
     bannerRow->addWidget(bannerDismiss);

@@ -1085,6 +1085,11 @@ private:
     // finished) shows the current progress / restart button.
     bool downloading_ = false;
     bool downloadCancelled_ = false;
+    // 忽略此版本 clicked during/after this download: keeps
+    // the downloaded banner hidden (update_logic::
+    // showDownloadedBanner). Reset when a download starts, so
+    // a pre-manual-check dismissal does not suppress it.
+    bool updateDismissedThisDownload_ = false;
     int downloadAttempt_ = 0; // index into update_logic sources
     QNetworkReply *downloadReply_ = nullptr;
     QFile *downloadFile_ = nullptr;
