@@ -355,20 +355,25 @@ inline QPixmap framelessCloseGlyph(const QColor& color, int logical, qreal dpr)
     return pm;
 }
 
-// 1-logical-px outline as four filled edge bands. drawRect
-// strokes centred on the edge coordinates, so the top/left
-// halves fall outside the window and clip while bottom/right
-// land fully inside -- at 150% DPI the bottom/right brand
-// border looked thicker than top/left (boss 2027-01-01).
+// Outline as four filled edge bands drawn in DEVICE pixels.
+// Logical 1px bands rasterise unevenly at fractional DPI:
+// at 150% 1 logical px = 1.5 physical, so depending on the
+// window size parity the bottom band landed on 1 physical px
+// while top/left/right got 2 (main window bottom looked
+// thinner, boss 2027-01-01; dialog bottom looked thicker
+// under the old centred drawRect stroke). Equal physical
+// thickness on all four edges: round(dpr) device px.
 inline void paintOutlineBand(QWidget* widget, const QColor& color)
 {
     QPainter painter(widget);
-    const int w = widget->width();
-    const int h = widget->height();
-    painter.fillRect(QRect(0, 0, w, 1), color);
-    painter.fillRect(QRect(0, h - 1, w, 1), color);
-    painter.fillRect(QRect(0, 0, 1, h), color);
-    painter.fillRect(QRect(w - 1, 0, 1, h), color);
+    painter.resetTransform();
+    const int w = painter.device()->width();
+    const int h = painter.device()->height();
+    const int t = qMax(1, qRound(widget->devicePixelRatioF()));
+    painter.fillRect(QRect(0, 0, w, t), color);
+    painter.fillRect(QRect(0, h - t, w, t), color);
+    painter.fillRect(QRect(0, 0, t, h), color);
+    painter.fillRect(QRect(w - t, 0, t, h), color);
 }
 
 class Dialog : public QDialog

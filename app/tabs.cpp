@@ -146,6 +146,10 @@ void MainWindow::buildTitleBar(QWidget *center) {
     layout->addWidget(updateBanner_);
     layout->addWidget(center, 1);
     setCentralWidget(central);
+    frameOverlay_ = new FrameOverlay(central);
+    frameOverlay_->setGeometry(central->rect());
+    frameOverlay_->raise();
+    frameOverlay_->show();
 }
 
 void MainWindow::restoreLayout() {

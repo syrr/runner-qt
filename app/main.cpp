@@ -947,6 +947,7 @@ void MainWindow::changeEvent(QEvent *event) {
             (isMaximized() || isFullScreen()) ? 0 : 1;
         centralLayout_->setContentsMargins(frame, frame, frame,
                                            frame);
+        if (frameOverlay_) frameOverlay_->setVisible(frame != 0);
     }
     // Returning to the window views the current tab: clear
     // its unread now (not on background attach/overview).
@@ -965,6 +966,10 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
+    if (frameOverlay_ && centralWidget()) {
+        frameOverlay_->setGeometry(centralWidget()->rect());
+        frameOverlay_->raise();
+    }
     if (toast_ && toast_->isVisible())
         toast_->move((width() - toast_->width()) / 2,
                      height() - toast_->height() - 16);

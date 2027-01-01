@@ -825,6 +825,23 @@ private:
     QString glyph_;
 };
 
+// Brand frame overlay: paints the four edge bands in device
+// pixels over the content. The old central-widget-background
+// + 1-logical-px inset rasterised unevenly at 150% DPI
+// (bottom band 1 physical px, others 2 -- boss 2027-01-01).
+class FrameOverlay : public QWidget {
+public:
+    explicit FrameOverlay(QWidget *parent) : QWidget(parent) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        setFocusPolicy(Qt::NoFocus);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        frameless::paintOutlineBand(this, QColor(0xd9, 0x77, 0x06));
+    }
+};
+
 class MainWindow : public QMainWindow {
 public:
     // Second launch (single_instance.h): foreground this window
@@ -962,6 +979,7 @@ private:
            perfLastSnapshotCount_ = 0;
     QWidget *titleBar_ = nullptr;
     QVBoxLayout *centralLayout_ = nullptr; // amber frame inset
+    FrameOverlay *frameOverlay_ = nullptr;
     TitleTabBar *titleTabBar_ = nullptr;
     TitleBarButton *plusButton_ = nullptr;
     TitleBarButton *settingsButton_ = nullptr;
