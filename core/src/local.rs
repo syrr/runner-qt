@@ -334,6 +334,55 @@ impl<'a> Binary<'a> {
 
 // ---- overview synthesis (pure, unit-tested) ----
 
+/// Background-work evidence from AgentObservation:
+/// (active OSC 7501 child records, ended-turn-with-background
+/// flag). Official Runner surfaces these as detail text only
+/// and never lifts root status (upstream #1556: pi main idle
+/// while a subagent runs). qt lifts idle -> working on either
+/// signal; whether pi emits child records is what the
+/// diagnostic log (bg_diag_lines) verifies on boss's machine.
+pub fn background_work(agent: &Value) -> (u64, bool) {
+    let obs = &agent["observation"];
+    (
+        obs["program_status"]["background_tasks"]
+            .as_u64().unwrap_or(0),
+        obs["background"].as_bool().unwrap_or(false),
+    )
+}
+
+/// Diagnostic lines for background-work transitions: one line
+/// per session whose (lifecycle, activity, background_tasks,
+/// background) signature changed since `seen`, but only while
+/// the root activity is not already working or background
+/// work is present -- the idle-with-subagent case boss
+/// reproduces. Pure; caller writes lines to local-attach.log.
+pub fn bg_diag_lines(
+    statuses: &Value,
+    seen: &mut std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(map) = statuses.as_object() else { return lines };
+    for (id, agent) in map {
+        let (tasks, background) = background_work(agent);
+        let activity = agent["observation"]["activity"]
+            .as_str().unwrap_or("");
+        let lifecycle = agent["lifecycle"].as_str().unwrap_or("");
+        let sig = format!("{lifecycle}/{activity}/{tasks}/{background}");
+        if seen.get(id) == Some(&sig) { continue; }
+        let interesting = activity != "working"
+            && (tasks > 0 || background
+                || seen.contains_key(id));
+        seen.insert(id.clone(), sig);
+        if interesting {
+            lines.push(format!(
+                "bg-status session={id} lifecycle={lifecycle} \
+                 activity={activity} background_tasks={tasks} \
+                 background={background}"));
+        }
+    }
+    lines
+}
+
 /// Map daemon AgentStatus JSON to the Qt status vocabulary
 /// (needsYou / working / starting / idle / stopped / error).
 pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool, i64) {
@@ -353,9 +402,13 @@ pub fn map_status(agent: Option<&Value>, entry_status: &str) -> (String, bool, i
         _ => {
             let interactions = agent["observation"]["interactions"]
                 .as_array().map(|a| !a.is_empty()).unwrap_or(false);
+            let (bg_tasks, background) = background_work(agent);
             if interactions {
                 "needsYou"
-            } else if agent["observation"]["activity"].as_str() == Some("working") {
+            } else if agent["observation"]["activity"].as_str() == Some("working")
+                || bg_tasks > 0 || background {
+                // #1556: main idle while subagent/background
+                // work runs still counts as working in qt.
                 "working"
             } else {
                 "idle"
@@ -901,6 +954,9 @@ struct Session {
     latest_projects: Value,
     latest_entries: Value,
     latest_statuses: Value,
+    /// Last bg-status diagnostic signature per session
+    /// (transition-only logging, #1556 verification).
+    bg_diag_seen: HashMap<String, String>,
     latest_mission_snapshots: Vec<Value>,
     latest_archived: Value,
     session_kinds: HashMap<String, String>,
@@ -931,6 +987,7 @@ impl Session {
             latest_projects: json!([]),
             latest_entries: json!([]),
             latest_statuses: json!({}),
+            bg_diag_seen: HashMap::new(),
             latest_mission_snapshots: Vec::new(),
             latest_archived: json!([]),
             session_kinds: HashMap::new(),
@@ -1371,7 +1428,13 @@ impl Session {
                             }
                             self.latest_entries = value;
                         }
-                        "statuses" => self.latest_statuses = value,
+                        "statuses" => {
+                            for line in bg_diag_lines(
+                                &value, &mut self.bg_diag_seen) {
+                                diag(&line);
+                            }
+                            self.latest_statuses = value;
+                        }
                         "archived" => self.latest_archived = value,
                         "missions" => {
                             // Fan out mission_status per live
@@ -2860,6 +2923,22 @@ mod tests {
             "observation":{"activity":"idle",
                 "interactions":[{"id":"1","reason":"approval"}]}})), "running");
         assert_eq!(s, "needsYou");
+        // #1556: idle root + background child records = working.
+        let (s, _, _) = map_status(Some(&json!({
+            "lifecycle":"running",
+            "observation":{"activity":"idle","interactions":[],
+                "program_status":{"background_tasks":2}}})), "running");
+        assert_eq!(s, "working");
+        let (s, _, _) = map_status(Some(&json!({
+            "lifecycle":"running",
+            "observation":{"activity":"ready","interactions":[],
+                "background":true}})), "running");
+        assert_eq!(s, "working");
+        let (s, _, _) = map_status(Some(&json!({
+            "lifecycle":"running",
+            "observation":{"activity":"idle","interactions":[],
+                "program_status":{"background_tasks":0}}})), "running");
+        assert_eq!(s, "idle");
         let (s, _, _) = map_status(Some(&json!({"lifecycle":"stopped"})), "running");
         assert_eq!(s, "stopped");
         let (s, u, _) = map_status(None, "crashed");
