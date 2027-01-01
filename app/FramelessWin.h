@@ -355,6 +355,22 @@ inline QPixmap framelessCloseGlyph(const QColor& color, int logical, qreal dpr)
     return pm;
 }
 
+// 1-logical-px outline as four filled edge bands. drawRect
+// strokes centred on the edge coordinates, so the top/left
+// halves fall outside the window and clip while bottom/right
+// land fully inside -- at 150% DPI the bottom/right brand
+// border looked thicker than top/left (boss 2027-01-01).
+inline void paintOutlineBand(QWidget* widget, const QColor& color)
+{
+    QPainter painter(widget);
+    const int w = widget->width();
+    const int h = widget->height();
+    painter.fillRect(QRect(0, 0, w, 1), color);
+    painter.fillRect(QRect(0, h - 1, w, 1), color);
+    painter.fillRect(QRect(0, 0, 1, h), color);
+    painter.fillRect(QRect(w - 1, 0, 1, h), color);
+}
+
 class Dialog : public QDialog
 {
 public:
@@ -529,11 +545,8 @@ protected:
     {
         QDialog::paintEvent(event);
 #ifdef _WIN32
-        if (m_outlineColor.isValid()) {
-            QPainter painter(this);
-            painter.setPen(m_outlineColor);
-            painter.drawRect(QRect(0, 0, width() - 1, height() - 1));
-        }
+        if (m_outlineColor.isValid())
+            paintOutlineBand(this, m_outlineColor);
 #endif
     }
 
@@ -693,11 +706,8 @@ protected:
     {
         QMainWindow::paintEvent(event);
 #ifdef _WIN32
-        if (needsWin7FrameWorkaround() && m_outlineColor.isValid()) {
-            QPainter painter(this);
-            painter.setPen(m_outlineColor);
-            painter.drawRect(QRect(0, 0, width() - 1, height() - 1));
-        }
+        if (needsWin7FrameWorkaround() && m_outlineColor.isValid())
+            paintOutlineBand(this, m_outlineColor);
 #endif
     }
 

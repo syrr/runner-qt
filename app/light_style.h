@@ -102,7 +102,7 @@ QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #c6c9d1;
               selection-background-color: #d6d9e0; selection-color: #1c1d22; outline: none; }
 QDialog { background: #f8f8fa; }
 #settingsContent, #settingsContent QWidget { background: #fcfcfd; }
-#settingsBottomBar { background: #e6e8ec; border-top: 1px solid #d0d3da; }
+#settingsBottomBar { background: #e2e4e9; border-top: 1px solid #d0d3da; }
 QLabel { background: transparent; }
 #newPopup { background: #ffffff; border: 1px solid #cdd0d7; }
 #toast { background: #1c1d22; color: #ffffff; padding: 6px 14px; }
@@ -120,7 +120,7 @@ QProgressBar::chunk { background: #d97706; }
 #paletteList { background: #ffffff; border: none; outline: none; }
 #paletteFooter { background: #f8f8fa; border-top: 1px solid #d9dbe1;
                  color: #8a8d99; font-size: 11px; padding: 4px 12px; }
-#settingsNav { background: #e2e4e9; }
+#settingsNav { background: #e6e8ec; }
 #settingsNavButton { background: transparent; border: none; border-radius: 0;
                      text-align: left; padding: 0 12px; color: #1c1d22; }
 #settingsNavButton:hover { background: #eceef2; }
