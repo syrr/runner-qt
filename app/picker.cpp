@@ -38,8 +38,8 @@ void MainWindow::showPicker(bool split, Qt::Orientation orientation,
                               true);
     pickerEdit_->setPlaceholderText(
         mode == PickerNew ? "搜索要新建的智能体 / 终端…"
-        : split           ? "搜索会话（分屏）…"
-                          : "搜索会话…");
+        : split           ? "搜索会话（分屏，@节点 过滤）…"
+                          : "搜索会话（@节点 过滤，如 pi @HP）…");
     pickerEdit_->setClearButtonEnabled(true);
     layout->addWidget(pickerEdit_);
     // Step-2 cwd row, hidden until an agent/terminal is
@@ -218,9 +218,23 @@ void MainWindow::refreshPicker() {
                  cur.data(kPickerAskRole).toString() + "|" +
                  QString::number(cur.data(kPickerOpenGroupRole).toBool());
     pickerModel_->clear();
-    auto matches = [&query](const QString &hay) {
-        return query.isEmpty() ||
-               hay.contains(query, Qt::CaseInsensitive);
+    // @node terms filter by node, other terms by session
+    // text, any order (boss 2027-01-01).
+    picker_logic::Filter filter =
+        picker_logic::parseFilter(query.toStdString());
+    auto termsMatch = [](const std::vector<std::string> &terms,
+                         const QString &hay) {
+        for (const std::string &t : terms)
+            if (!hay.contains(QString::fromStdString(t),
+                              Qt::CaseInsensitive))
+                return false;
+        return true;
+    };
+    auto nodeOk = [&](const QString &node) {
+        return termsMatch(filter.nodeTerms, node);
+    };
+    auto matches = [&](const QString &hay) {
+        return termsMatch(filter.textTerms, hay);
     };
     auto chatHay = [this](const ChatInfo &chat, const QString &node) {
         return chat.title + " " +
@@ -299,7 +313,8 @@ void MainWindow::refreshPicker() {
                     chat.kind = pane->isShell ? "shell" : "agent";
                     chat.unread = pane->unread;
                 }
-                if (matches(chatHay(chat, nodeName) + " 已打开"))
+                if (nodeOk(nodeName) &&
+                    matches(chatHay(chat, nodeName) + " 已打开"))
                     openRows.append({chat, nodeName});
             }
         if (!openRows.isEmpty()) {
@@ -323,13 +338,16 @@ void MainWindow::refreshPicker() {
         QVector<ChatInfo> sessions = sessionsOf(id);
         QVector<MissionInfo> missions = missionsByHost_.value(id);
         QVector<ChatInfo> archived = archivedByHost_.value(id);
-        bool nodeMatches = matches(name);
+        // Node passes @terms; with no text terms every
+        // session of a passing node shows (plain node search
+        // and "@node" alone behave the same).
+        bool nodeMatches = nodeOk(name) && filter.textTerms.empty();
         // Decide visibility per group first so an empty node
         // header never appears under a search.
         QVector<ChatInfo> direct;
         for (const ChatInfo &chat : sessions)
             if (!chat.isMissionMember() &&
-                (nodeMatches || matches(chatHay(chat, name))))
+                nodeOk(name) && (nodeMatches || matches(chatHay(chat, name))))
                 direct.append(chat);
         struct MissionRows {
             MissionInfo mission;
@@ -341,18 +359,18 @@ void MainWindow::refreshPicker() {
             MissionRows rows;
             rows.mission = mission;
             bool missionMatches =
-                nodeMatches || matches(mission.title + " " +
-                                       mission.crew + " " + name);
+                nodeOk(name) && (nodeMatches || matches(mission.title + " " +
+                                       mission.crew + " " + name));
             for (const QString &sid : mission.memberSessions)
                 for (const ChatInfo &chat : sessions)
-                    if (chat.session == sid &&
+                    if (chat.session == sid && nodeOk(name) &&
                         (missionMatches ||
                          matches(chatHay(chat, name))))
                         rows.members.append(chat);
             for (const AskInfo &ask : mission.asks)
-                if (missionMatches ||
+                if (nodeOk(name) && (missionMatches ||
                     matches(ask.prompt + " @" + ask.from + " " +
-                            mission.title))
+                            mission.title)))
                     rows.asks.append(ask);
             if (!rows.members.isEmpty() || !rows.asks.isEmpty() ||
                 (query.isEmpty() && !mission.memberSessions.isEmpty()))
@@ -360,8 +378,8 @@ void MainWindow::refreshPicker() {
         }
         QVector<ChatInfo> shownArchived;
         for (const ChatInfo &chat : archived)
-            if (nodeMatches || matches(chatHay(chat, name) +
-                                       " 已归档 archived"))
+            if (nodeOk(name) && (nodeMatches || matches(chatHay(chat, name) +
+                                       " 已归档 archived"))) 
                 shownArchived.append(chat);
         if (!query.isEmpty() && direct.isEmpty() &&
             missionRows.isEmpty() && shownArchived.isEmpty() &&

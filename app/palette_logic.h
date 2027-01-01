@@ -235,4 +235,36 @@ namespace picker_logic {
 inline bool archivedRowsVisible(bool expanded, bool searching) {
     return expanded || searching;
 }
+
+// K-panel filter syntax (boss 2027-01-01): whitespace-separated
+// terms; a term starting with '@' filters by node name, other
+// terms filter session text. Order is free: "@HP pi" and
+// "pi @HP" are the same. A bare "@" is ignored (mid-typing).
+struct Filter {
+    std::vector<std::string> nodeTerms;
+    std::vector<std::string> textTerms;
+    bool empty() const {
+        return nodeTerms.empty() && textTerms.empty();
+    }
+};
+inline Filter parseFilter(const std::string &query) {
+    Filter out;
+    std::string term;
+    auto flush = [&] {
+        if (term.empty()) return;
+        if (term[0] == '@') {
+            if (term.size() > 1)
+                out.nodeTerms.push_back(term.substr(1));
+        } else {
+            out.textTerms.push_back(term);
+        }
+        term.clear();
+    };
+    for (char c : query) {
+        if (c == ' ' || c == '\t') flush();
+        else term += c;
+    }
+    flush();
+    return out;
+}
 }  // namespace picker_logic

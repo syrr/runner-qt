@@ -55,6 +55,21 @@ int main() {
     CHECK(picker_logic::archivedRowsVisible(true, false));
     CHECK(picker_logic::archivedRowsVisible(false, true)); // search shows archived
 
+    // K filter: @node anywhere, other terms are session text.
+    {
+        auto f = picker_logic::parseFilter("@HP pi");
+        CHECK(f.nodeTerms.size() == 1 && f.nodeTerms[0] == "HP");
+        CHECK(f.textTerms.size() == 1 && f.textTerms[0] == "pi");
+        auto g = picker_logic::parseFilter("pi @HP");
+        CHECK(g.nodeTerms == f.nodeTerms && g.textTerms == f.textTerms);
+        auto h = picker_logic::parseFilter("  @  ");
+        CHECK(h.empty()); // bare @ ignored mid-typing
+        auto i = picker_logic::parseFilter("@HP");
+        CHECK(i.nodeTerms.size() == 1 && i.textTerms.empty());
+        auto j = picker_logic::parseFilter("hello world");
+        CHECK(j.nodeTerms.empty() && j.textTerms.size() == 2);
+    }
+
     // Ctrl+1..9 is a 1-based tab index, not "last tab" for 9.
     CHECK(jumpTabIndex(1, 3) == 0);
     CHECK(jumpTabIndex(3, 3) == 2);
