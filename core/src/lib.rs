@@ -430,13 +430,37 @@ fn send_routed(cmd: Value) {
     }
 }
 
+/// Apply the one mode (boss 2027-01-02): builtin = local
+/// + remote own daemon, companion host on, official relay
+/// only; official = both delegate, companion off.
+/// Neither daemon is stopped by switching; sessions on
+/// both keep running, enrollment/pairings untouched.
+/// Companion host on/off itself applies at own-daemon
+/// restart (own_host::maybe_start reads state then).
+fn apply_mode_command(builtin: bool) {
+    with_state(|s| { s.apply_mode(builtin); s.save(); });
+    ensure_own();
+    sync_backend_gate();
+    // Daemon-hosted companion client starts/stops there
+    // (identity store single-owner).
+    send_own(json!({"cmd": "setRemoteBackend",
+                    "backend": if builtin { "own" }
+                               else { "official" }}));
+    emit_settings();
+    send_routed(json!({"cmd":"refreshNodes","host":""}));
+}
+
 fn emit_settings() {
     let (local_enabled, backend, remote_backend, companion_enabled,
          companion_direct) = with_state(|s| {
         (s.local_enabled, s.backend, s.remote_backend, s.companion_enabled,
          s.companion_direct.clone())
     });
+    let builtin = backend == state::Backend::Own
+        || remote_backend == state::Backend::Own
+        || companion_enabled;
     emit(json!({"event":"settings","localEnabled":local_enabled,
+                "mode":if builtin { "builtin" } else { "official" },
                 "backend":backend.as_str(),
                 "remoteBackend":remote_backend.as_str(),
                 "companionEnabled":companion_enabled,
@@ -539,9 +563,9 @@ pub extern "C" fn rq_init(
 /// unarchiveSession{host,session} (local only) |
 /// deleteArchivedSession{host,session} (local only) |
 /// markViewed{host,session} | setLocalEnabled{enabled} |
-/// setBackend{backend:"official"|"own"} |
-/// setCompanion{enabled,direct} (own companion host,
-/// persisted here, read by the own daemon at start) |
+/// setMode{mode:"builtin"|"official"} (boss 2027-01-02:
+/// the only mode switch; legacy setBackend/
+/// setRemoteBackend/setCompanion map onto it) |
 /// setLocalPalette{palette} |
 /// enrollmentStatus | enrollmentStart{origin?} |
 /// enrollmentCancel | enrollmentConfirm{accept} |
@@ -585,53 +609,23 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             sync_backend_gate();
             emit_settings();
         }
-        "setBackend" => {
-            // 本机 backend switch (Settings -> 账户):
-            // "official" (default) | "own". Persisted in
-            // core state (authoritative at startup) and
-            // mirrored to QSettings by Qt. Neither daemon
-            // is stopped; sessions on both keep running.
-            let backend = state::Backend::parse(
-                cmd["backend"].as_str().unwrap_or("official"));
-            with_state(|s| { s.backend = backend; s.save(); });
-            sync_backend_gate();
-            emit_settings();
-            // Fresh overview from the newly serving backend
-            // (+ delegate directory, unchanged).
-            send_routed(json!({"cmd":"refreshNodes","host":""}));
+        "setMode" => {
+            apply_mode_command(
+                cmd["mode"].as_str() == Some("builtin"));
         }
-        "setRemoteBackend" => {
-            let backend = state::Backend::parse(
-                cmd["backend"].as_str().unwrap_or("official"));
-            with_state(|s| { s.remote_backend = backend; s.save(); });
-            ensure_own();
-            sync_backend_gate();
-            // Daemon-hosted companion client starts/stops
-            // there (identity store single-owner).
-            send_own(cmd.clone());
-            emit_settings();
-            send_routed(json!({"cmd":"refreshNodes","host":""}));
+        // Legacy switches (pre-2027-01-02 UI/scripts): map
+        // onto the one mode instead of recreating a mixed
+        // state. own/enabled -> builtin, else official.
+        "setBackend" | "setRemoteBackend" => {
+            apply_mode_command(state::Backend::parse(
+                cmd["backend"].as_str().unwrap_or("official"))
+                == state::Backend::Own);
         }
         "setCompanion" => {
-            // Own companion host (Settings -> 账户): persist
-            // enabled + direct listen address in core state
-            // (authoritative for the own daemon, which reads
-            // them in own_host::maybe_start) and mirror to
-            // QSettings companion/* by Qt. Takes effect on
-            // daemon restart; nothing is started/stopped or
-            // forwarded here. Partial updates keep the
-            // absent field.
-            with_state(|s| {
-                if let Some(enabled) = cmd["enabled"].as_bool() {
-                    s.companion_enabled = enabled;
-                }
-                if let Some(direct) = cmd["direct"].as_str() {
-                    s.companion_direct =
-                        direct.trim().to_string();
-                }
-                s.save();
-            });
-            emit_settings();
+            // Direct address is hidden/ignored now
+            // (official relay only).
+            apply_mode_command(
+                cmd["enabled"].as_bool().unwrap_or(false));
         }
         "enroll" => {
             // Legacy alias for enrollmentStart.

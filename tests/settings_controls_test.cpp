@@ -160,14 +160,14 @@ int main(int argc, char **argv) {
         CHECK(table->height() == 150); // min height floor
     }
     // Account page fits the dialog content width (boss
-    // 2027-01-02: 设置/账户页宽度不够，部分内容被遮挡).
-    // Dialog 820 - nav 170 = 650 for the page; the page
-    // scroll area's horizontal scrollbar is off, so the
-    // content minimum width must not exceed 650. Before
-    // the fix the enrollment section's 9 buttons in one
-    // row (~768px) and wrap labels holding a verification
-    // URI / pairing link (longest-word minimum) clipped
-    // the right side.
+    // 2027-01-02: 设置/账户页宽度不够，部分内容被遮挡;
+    // then simplified to two modes the same day). Dialog
+    // 820 - nav 170 = 650 for the page; the page scroll
+    // area's horizontal scrollbar is off, so the content
+    // minimum width must not exceed 650. Wrap labels
+    // holding a verification URI / pairing link
+    // (longest-word minimum) must wrap, and the
+    // simplified button rows must fit.
     {
         auto *page = new QWidget; // scroll area owns it
         auto *pageLayout = new QVBoxLayout(page);
@@ -184,19 +184,27 @@ int main(int argc, char **argv) {
             "QRSTUVWXYZ0123456789-_abcdefghijklmnopqrstuv",
             page);
         pageLayout->addWidget(link);
+        // Mode selector (300px input) + simplified rows:
+        // enrollment intermediate buttons, daemon restart,
+        // pairing link.
+        auto *mode = new QComboBox(page);
+        mode->setFixedWidth(settings_logic::kInputWidth);
+        mode->addItems({"内置 daemon", "官方 daemon"});
+        pageLayout->addWidget(mode);
         QVector<QPushButton *> buttons;
         for (const char *text :
              {"开始注册", "打开授权页面", "取消", "确认账号",
-              "拒绝", "暂停 relay", "恢复 relay",
-              "注销自有身份", "刷新状态"})
+              "拒绝", "注销", "重启内置 daemon",
+              "生成配对链接", "复制链接", "关闭窗口"})
             buttons.append(new QPushButton(
                 QString::fromUtf8(text), page));
         pageLayout->addLayout(settings_layout::buttonRow(
             {buttons[0], buttons[1], buttons[2], buttons[3],
-             buttons[4]}));
+             buttons[4], buttons[5]}));
         pageLayout->addLayout(settings_layout::buttonRow(
-            {buttons[5], buttons[6], buttons[7],
-             buttons[8]}));
+            {buttons[6]}));
+        pageLayout->addLayout(settings_layout::buttonRow(
+            {buttons[7], buttons[8], buttons[9]}));
         // Tall enough that the outer frame must scroll.
         for (int i = 0; i < 40; ++i)
             pageLayout->addWidget(settings_layout::wrapLabel(

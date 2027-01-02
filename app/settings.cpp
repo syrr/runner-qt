@@ -516,8 +516,31 @@ void MainWindow::openSettings(int page) {
     auto *directPage = new QWidget(pages);
     auto *dLayout = new QVBoxLayout(directPage);
     dLayout->setContentsMargins(0, 0, 0, 0);
+    // Two modes only (boss 2027-01-02): builtin daemon
+    // (local + remote own, companion host on, official
+    // relay only) or official daemon (both delegate;
+    // retire after builtin is stable). This replaces the
+    // separate 本机后端 / 远程后端 switches and the
+    // companion host toggle + direct address (hidden:
+    // self-built relay/direct not considered for now).
+    auto *modeHeading = sectionHeading("使用模式", directPage);
+    dLayout->addWidget(modeHeading);
+    auto *modeCombo = new QComboBox(directPage);
+    modeCombo->setFixedWidth(settings_logic::kInputWidth);
+    modeCombo->addItems({"内置 daemon", "官方 daemon"});
+    modeCombo->setCurrentIndex(
+        settings_logic::modeIndex(mode_.toStdString()));
+    dLayout->addWidget(modeCombo);
+    auto *modeNote = settings_layout::wrapLabel(
+        "内置 daemon：本机与远程都由 runner-qt 自带 daemon "
+        "处理，经官方 relay 连接其他设备。官方 daemon："
+        "委托本机官方 Runner（内置稳定后退役）。切换不停止"
+        "任一 daemon，已有会话保留；注册与配对不丢失。",
+        directPage);
+    modeNote->setForegroundRole(QPalette::Mid);
+    dLayout->addWidget(modeNote);
     auto *localCheck = new QCheckBox(
-        "连接本地 Runner 进程（本机节点）", directPage);
+        "显示本机节点", directPage);
     localCheck->setChecked(localEnabled_);
     connect(localCheck, &QCheckBox::toggled, this, [this](bool on) {
         localEnabled_ = on;
@@ -526,228 +549,73 @@ void MainWindow::openSettings(int page) {
         refreshSessionUi();
     });
     dLayout->addWidget(localCheck);
-    // 本机 backend switch (own-daemon P3): official
-    // delegate (default, unchanged) vs runner-qt's own
-    // --daemon for host "local". Remote nodes delegate
-    // through the official Runner either way until the
-    // companion driver lands. Persisted in core state +
-    // QSettings backend/mode; neither daemon is stopped
-    // by switching, sessions on both keep running.
-    {
-        auto *heading = sectionHeading("本机后端", directPage);
-        heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
-        auto *backendCombo = new QComboBox(directPage);
-        backendCombo->setFixedWidth(settings_logic::kInputWidth);
-        backendCombo->addItems(
-            {"官方 Runner（委托，默认）", "自有 daemon（runner-qt --daemon）"});
-        backendCombo->setCurrentIndex(settings_logic::backendIndex(
-            backend_.toStdString()));
-        connect(backendCombo, &QComboBox::currentIndexChanged,
-                this, [this](int index) {
-            backend_ = QString::fromStdString(
-                settings_logic::backendName(index));
-            saveSettingChecked("backend/mode", backend_);
-            sendCommand({{"cmd", "setBackend"},
-                         {"backend", backend_}});
-            if (rebuildDirectTable_) rebuildDirectTable_();
-            refreshSessionUi();
-            showToast(backend_ == "own"
-                ? "本机已切换到自有 daemon（远程仍委托官方 Runner）"
-                : "本机已切换到官方 Runner");
-        });
-        dLayout->addWidget(backendCombo);
-        auto *note = settings_layout::wrapLabel(
-            "自有 daemon 随切换自动启动（同一 exe 的 --daemon），"
-            "GUI 退出或切回官方后会话仍保留，切换后本机会话列表以新后端为准、切回可见原会话；远程节点在 companion "
-            "驱动完成前仍经官方 Runner 委托。停止自有 daemon 会结束"
-            "其全部会话；当前后端为自有 daemon 时停止后会自动重启"
-            "（可用于更新 daemon 版本）。",
-            directPage);
-        note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
-        auto *row = new QHBoxLayout;
-        auto *stopBtn = new QPushButton("停止自有 daemon", directPage);
-        connect(stopBtn, &QPushButton::clicked, this, [this] {
-            auto answer = QMessageBox::question(
-                this, "停止自有 daemon",
-                "停止会结束自有 daemon 的全部会话。\n\n确定停止？",
-                QMessageBox::Yes | QMessageBox::No,
-                QMessageBox::No);
-            if (answer != QMessageBox::Yes) return;
-            // rq_daemon_stop blocks on the pipe; keep the
-            // UI thread out of it.
-            std::thread([this, self = QPointer<MainWindow>(this)] {
-                int rc = rq_daemon_stop();
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, rc, self] {
-                        if (!self) return;
-                        showToast(rc == 0
-                            ? "自有 daemon 已停止"
-                            : "自有 daemon 未运行或停止失败");
-                    },
-                    Qt::QueuedConnection);
-            }).detach();
-        });
-        row->addWidget(stopBtn);
-        row->addStretch();
-        dLayout->addLayout(row);
-    }
-    {
-        auto *heading = sectionHeading("远程后端", directPage);
-        heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
-        auto *remoteCombo = new QComboBox(directPage);
-        remoteCombo->setFixedWidth(settings_logic::kInputWidth);
-        remoteCombo->addItems(
-            {"官方 Runner（委托，默认）", "自有 companion client"});
-        remoteCombo->setCurrentIndex(settings_logic::backendIndex(
-            remoteBackend_.toStdString()));
-        connect(remoteCombo, &QComboBox::currentIndexChanged,
-                this, [this](int index) {
-            remoteBackend_ = QString::fromStdString(
-                settings_logic::backendName(index));
-            saveSettingChecked("backend/remoteMode", remoteBackend_);
-            sendCommand({{"cmd", "setRemoteBackend"},
-                         {"backend", remoteBackend_}});
-            if (rebuildDirectTable_) rebuildDirectTable_();
-            refreshSessionUi();
-            showToast(remoteBackend_ == "own"
-                ? "远程已切换到自有 companion client（需自有身份配对）"
-                : "远程已切换到官方 Runner 委托");
-        });
-        dLayout->addWidget(remoteCombo);
-        auto *note = settings_layout::wrapLabel(
-            "自有 client 在自有 daemon 内运行，复用其身份与配对；"
-            "同一节点只走一条路。切回委托不删除自有配对。",
-            directPage);
-        note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
-    }
-    // Companion host (own-daemon P1): the own daemon can
-    // serve this machine to other devices directly and/or
-    // via relay. Persisted in core state (authoritative
-    // for the daemon, read in own_host::maybe_start) +
-    // QSettings companion/* mirror read back here at
-    // settings build (the core settings event also carries
-    // companionEnabled/companionDirect). Default off = no
-    // listener; changes apply on daemon restart.
-    {
-        auto *heading = sectionHeading("companion host", directPage);
-        heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
-        auto *companionCheck = new QCheckBox(
-            "启用自有 companion host（直连/relay）", directPage);
-        companionCheck->setChecked(
-            settings.value("companion/enabled", false).toBool());
-        auto *directRow = new QHBoxLayout;
-        auto *directLabel = new QLabel("直连地址", directPage);
-        auto *companionDirect = new QLineEdit(directPage);
-        companionDirect->setFixedWidth(
-            settings_logic::kInputWidth);
-        companionDirect->setPlaceholderText(
-            "0.0.0.0:41920（留空 = 仅 relay）");
-        companionDirect->setText(
-            settings.value("companion/direct", "").toString());
-        directRow->addWidget(directLabel);
-        directRow->addWidget(companionDirect);
-        directRow->addStretch();
-        // Loose ip:port check (empty = relay only): IPv4
-        // literal or [IPv6], port 1-65535. The daemon
-        // parses it as a socket address and logs/skips a
-        // malformed value rather than failing relay.
-        auto validDirect = [](const QString &text) {
-            QString v = text.trimmed();
-            if (v.isEmpty()) return true;
-            int colon = v.lastIndexOf(':');
-            if (colon <= 0 || colon == v.size() - 1)
-                return false;
-            QString host = v.left(colon);
-            bool ok = false;
-            int port = v.mid(colon + 1).toInt(&ok);
-            if (!ok || port < 1 || port > 65535) return false;
-            if (host.startsWith('[') && host.endsWith(']'))
-                return host.contains(':');
-            for (QChar c : host)
-                if (!c.isDigit() && c != '.') return false;
-            return host.contains('.');
-        };
-        auto saveCompanion = [this, companionCheck,
-                              companionDirect, validDirect] {
-            bool on = companionCheck->isChecked();
-            QString direct = companionDirect->text().trimmed();
-            // Never persist a half-typed invalid address
-            // (e.g. toggling the checkbox mid-edit).
-            if (!validDirect(direct))
-                direct = QSettings()
-                             .value("companion/direct", "")
-                             .toString();
-            saveSettingChecked("companion/enabled", on);
-            saveSettingChecked("companion/direct", direct);
-            sendCommand({{"cmd", "setCompanion"},
-                         {"enabled", on},
-                         {"direct", direct}});
-        };
-        connect(companionCheck, &QCheckBox::toggled, this,
-                [saveCompanion](bool) { saveCompanion(); });
-        connect(companionDirect, &QLineEdit::editingFinished,
-                this,
-                [this, companionDirect, validDirect,
-                 saveCompanion] {
-                    if (!validDirect(companionDirect->text())) {
-                        showError(
-                            "直连地址格式应为 ip:port"
-                            "（如 0.0.0.0:41920），"
-                            "留空表示仅 relay。");
-                        QSignalBlocker blocker(companionDirect);
-                        companionDirect->setText(
-                            QSettings()
-                                .value("companion/direct", "")
-                                .toString());
-                        return;
-                    }
-                    {
-                        QSignalBlocker blocker(companionDirect);
-                        companionDirect->setText(
-                            companionDirect->text().trimmed());
-                    }
-                    saveCompanion();
-                });
-        dLayout->addWidget(companionCheck);
-        dLayout->addLayout(directRow);
-        auto *note = settings_layout::wrapLabel(
-            "默认关闭，不监听任何端口。修改在自有 daemon 重启后"
-            "生效（用上方「停止自有 daemon」停止；当前后端为自有 "
-            "daemon 时停止后会自动重启并应用新设置）。直连地址"
-            "留空 = 仅 relay，不开直连监听。环境变量 "
-            "RQ_COMPANION=1/0、RQ_COMPANION_DIRECT 可覆盖此设置。",
-            directPage);
-        note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
-    }
+    // Mode-specific sections: exactly one box visible.
+    auto *builtinBox = new QWidget(directPage);
+    auto *bLayout = new QVBoxLayout(builtinBox);
+    bLayout->setContentsMargins(0, 0, 0, 0);
+    dLayout->addWidget(builtinBox);
+    auto *officialBox = new QWidget(directPage);
+    auto *oLayout = new QVBoxLayout(officialBox);
+    oLayout->setContentsMargins(0, 0, 0, 0);
+    dLayout->addWidget(officialBox);
+    auto refreshModeUi = [this, builtinBox, officialBox] {
+        bool builtin = mode_ == "builtin";
+        builtinBox->setVisible(builtin);
+        officialBox->setVisible(!builtin);
+        if (settingsOfficialAccountBox_)
+            settingsOfficialAccountBox_->setVisible(!builtin);
+    };
+    refreshModeUi();
+    connect(modeCombo, &QComboBox::currentIndexChanged,
+            this, [this, refreshModeUi](int index) {
+        mode_ = QString::fromStdString(
+            settings_logic::modeName(index));
+        bool builtin = mode_ == "builtin";
+        backend_ = builtin ? "own" : "official";
+        remoteBackend_ = backend_;
+        saveSettingChecked("backend/mode", backend_);
+        saveSettingChecked("backend/remoteMode", backend_);
+        saveSettingChecked("companion/enabled", builtin);
+        saveSettingChecked("companion/direct", QString());
+        sendCommand({{"cmd", "setMode"}, {"mode", mode_}});
+        refreshModeUi();
+        if (rebuildDirectTable_) rebuildDirectTable_();
+        refreshSessionUi();
+        showToast(builtin
+            ? "已切换到内置 daemon；重启内置 daemon 后 "
+              "relay 上线"
+            : "已切换到官方 daemon");
+        if (builtin) {
+            sendCommand({{"cmd", "enrollmentStatus"},
+                         {"host", ""}});
+            sendCommand({{"cmd", "pairingLinkStatus"},
+                         {"host", ""}});
+        }
+    });
     // Own enrollment (P1): register the own daemon's
     // identity with the hub via device code. Default
     // not enrolled; nothing starts until 开始注册 is
     // clicked. The daemon owns the flow + credential;
     // this section only renders `enrollment` events and
     // sends enrollment* commands. Status is queried
-    // when the account page is shown (connect-or-spawn
-    // the own daemon; companion host itself stays
-    // default off and is toggled above).
+    // when the account page is shown. Builtin mode only;
+    // companion host is on by mode, official relay only.
+    // Simplified (boss 2027-01-02): status one line +
+    // 开始注册/注销; intermediate buttons only while
+    // registering; pause/refresh buttons removed.
     {
         auto *heading = sectionHeading("自有身份注册", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
+        bLayout->addWidget(heading);
         auto *status = settings_layout::wrapLabel(
             "尚未查询注册状态", directPage);
-        dLayout->addWidget(status);
+        bLayout->addWidget(status);
         auto *detail =
             settings_layout::wrapLabel(QString(), directPage);
         detail->setTextInteractionFlags(
             Qt::TextSelectableByMouse);
         detail->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(detail);
+        bLayout->addWidget(detail);
         auto *startBtn = new QPushButton("开始注册", directPage);
         auto *openBtn =
             new QPushButton("打开授权页面", directPage);
@@ -755,22 +623,14 @@ void MainWindow::openSettings(int page) {
         auto *confirmBtn =
             new QPushButton("确认账号", directPage);
         auto *rejectBtn = new QPushButton("拒绝", directPage);
-        auto *pauseBtn =
-            new QPushButton("暂停 relay", directPage);
-        auto *resumeBtn =
-            new QPushButton("恢复 relay", directPage);
         auto *signOutBtn =
-            new QPushButton("注销自有身份", directPage);
-        auto *refreshBtn =
-            new QPushButton("刷新状态", directPage);
-        // Two rows (5 + 4): all 9 in one row need ~768px,
-        // wider than the 650px content area, and the right
-        // buttons were clipped (boss 2027-01-02).
-        dLayout->addLayout(settings_layout::buttonRow(
+            new QPushButton("注销", directPage);
+        // One row; only the buttons for the current state
+        // are visible (see refreshUi), so it fits the
+        // 650px content area.
+        bLayout->addLayout(settings_layout::buttonRow(
             {startBtn, openBtn, cancelBtn, confirmBtn,
-             rejectBtn}));
-        dLayout->addLayout(settings_layout::buttonRow(
-            {pauseBtn, resumeBtn, signOutBtn, refreshBtn}));
+             rejectBtn, signOutBtn}));
         connect(startBtn, &QPushButton::clicked, this, [this] {
             sendCommand({{"cmd", "enrollmentStart"},
                          {"host", ""}});
@@ -799,14 +659,6 @@ void MainWindow::openSettings(int page) {
             sendCommand({{"cmd", "enrollmentConfirm"},
                          {"host", ""}, {"accept", false}});
         });
-        connect(pauseBtn, &QPushButton::clicked, this, [this] {
-            sendCommand({{"cmd", "enrollmentPause"},
-                         {"host", ""}, {"paused", true}});
-        });
-        connect(resumeBtn, &QPushButton::clicked, this, [this] {
-            sendCommand({{"cmd", "enrollmentPause"},
-                         {"host", ""}, {"paused", false}});
-        });
         connect(signOutBtn, &QPushButton::clicked, this, [this] {
             auto answer = QMessageBox::question(
                 this, "注销自有身份",
@@ -820,14 +672,9 @@ void MainWindow::openSettings(int page) {
             sendCommand({{"cmd", "enrollmentSignOut"},
                          {"host", ""}});
         });
-        connect(refreshBtn, &QPushButton::clicked, this, [this] {
-            sendCommand({{"cmd", "enrollmentStatus"},
-                         {"host", ""}});
-        });
         auto refreshUi = [this, status, detail, startBtn,
                           openBtn, cancelBtn, confirmBtn,
-                          rejectBtn, pauseBtn, resumeBtn,
-                          signOutBtn, refreshBtn] {
+                          rejectBtn, signOutBtn] {
             QString state = enrollment_["state"].toString();
             bool paused = enrollment_["paused"].toBool();
             bool activated = enrollment_["activated"].toBool();
@@ -870,9 +717,6 @@ void MainWindow::openSettings(int page) {
                 enrollment_["hostName"].toString();
             if (!hostName.isEmpty())
                 lines.append("本机名称：" + hostName);
-            QString origin = enrollment_["origin"].toString();
-            if (!origin.isEmpty())
-                lines.append("服务：" + origin);
             QString fingerprint =
                 enrollment_["fingerprint"].toString();
             if (!fingerprint.isEmpty())
@@ -881,15 +725,15 @@ void MainWindow::openSettings(int page) {
             detail->setVisible(!lines.isEmpty());
             auto buttons = settings_logic::enrollmentButtons(
                 state.toStdString(), paused, !uri.isEmpty());
-            startBtn->setEnabled(buttons.start);
-            openBtn->setEnabled(buttons.openUrl);
-            cancelBtn->setEnabled(buttons.cancel);
-            confirmBtn->setEnabled(buttons.confirm);
-            rejectBtn->setEnabled(buttons.reject);
-            pauseBtn->setEnabled(buttons.pause);
-            resumeBtn->setEnabled(buttons.resume);
-            signOutBtn->setEnabled(buttons.signOut);
-            refreshBtn->setEnabled(buttons.refresh);
+            // Visible only when usable: idle shows 开始注册,
+            // enrolled shows 注销, intermediate states show
+            // their confirm/cancel buttons.
+            startBtn->setVisible(buttons.start);
+            openBtn->setVisible(buttons.openUrl);
+            cancelBtn->setVisible(buttons.cancel);
+            confirmBtn->setVisible(buttons.confirm);
+            rejectBtn->setVisible(buttons.reject);
+            signOutBtn->setVisible(buttons.signOut);
         };
         refreshEnrollmentUi_ = refreshUi;
         refreshUi();
@@ -898,7 +742,8 @@ void MainWindow::openSettings(int page) {
         // daemon only then, never at app startup.
         connect(navGroup, &QButtonGroup::idClicked, this,
                 [this](int id) {
-                    if (id == settings_logic::kAccountPage) {
+                    if (id == settings_logic::kAccountPage &&
+                        mode_ == "builtin") {
                         sendCommand(
                             {{"cmd", "enrollmentStatus"},
                              {"host", ""}});
@@ -908,38 +753,85 @@ void MainWindow::openSettings(int page) {
                     }
                 });
         auto *note = settings_layout::wrapLabel(
-            "默认未注册，不会自动注册。点击「开始注册」后，"
-            "自有 daemon 会生成本机身份并向 hub 申请用户码；"
-            "在浏览器打开授权页面、登录并批准这台电脑后，"
-            "回到这里确认账号。注册凭据只保存在自有 daemon "
-            "的身份库中，界面不显示、日志不记录。注册后账号"
-            "目录里会多一台自有电脑，与官方 Runner 的登录"
-            "互不影响；relay 上线还需上方 companion host "
-            "启用（默认关闭）。暂停 relay 只断开 relay "
-            "上线，不注销、不影响直连与远程 client。",
+            "不会自动注册。开始注册后在浏览器批准这台电脑，"
+            "回到这里确认账号；注册后经官方 relay 上线，"
+            "账号目录里会多一台自有电脑。",
             directPage);
         note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
+        bLayout->addWidget(note);
+    }
+    // Builtin daemon status + restart. The daemon is the
+    // same exe (--daemon), auto-started, retained after
+    // GUI exit (tray shows status / can stop it).
+    // Restart = stop; builtin mode auto-respawns it,
+    // which also applies mode/companion changes and
+    // updates the daemon version.
+    {
+        auto *heading = sectionHeading("内置 daemon", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        bLayout->addWidget(heading);
+        auto *status = settings_layout::wrapLabel(
+            "随 GUI 自动启动，退出 GUI 后保留（托盘图标可查看"
+            "状态、停止）。切换模式或注册后重启一次，relay "
+            "才上线。",
+            directPage);
+        status->setForegroundRole(QPalette::Mid);
+        bLayout->addWidget(status);
+        auto *row = new QHBoxLayout;
+        auto *restartBtn =
+            new QPushButton("重启内置 daemon", directPage);
+        connect(restartBtn, &QPushButton::clicked, this, [this] {
+            auto answer = QMessageBox::question(
+                this, "重启内置 daemon",
+                "重启会结束内置 daemon 的全部会话，然后自动"
+                "重新启动。\n\n确定重启？",
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+            if (answer != QMessageBox::Yes) return;
+            // rq_daemon_stop blocks on the pipe; keep the
+            // UI thread out of it.
+            std::thread([this, self = QPointer<MainWindow>(this)] {
+                int rc = rq_daemon_stop();
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, rc, self] {
+                        if (!self) return;
+                        showToast(rc == 0
+                            ? "内置 daemon 已重启"
+                            : "内置 daemon 未运行或重启失败");
+                        if (rc == 0) {
+                            sendCommand(
+                                {{"cmd", "enrollmentStatus"},
+                                 {"host", ""}});
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }).detach();
+        });
+        row->addWidget(restartBtn);
+        row->addStretch();
+        bLayout->addLayout(row);
     }
     // Link pairing (P1): one-time runner://pair link
     // for a new device (Runner15 / another runner-qt).
     // The daemon owns the window (300 s, single use);
     // this section only renders `pairingLink` events
-    // and sends pairingLink* commands. Requires the
-    // companion host above to be running.
+    // and sends pairingLink* commands. Builtin mode
+    // only; relay route needs enrollment + daemon
+    // restart after a mode switch.
     {
         auto *heading = sectionHeading("设备配对链接", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
+        bLayout->addWidget(heading);
         auto *status = settings_layout::wrapLabel(
             "配对窗口未打开", directPage);
-        dLayout->addWidget(status);
+        bLayout->addWidget(status);
         auto *linkLabel =
             settings_layout::wrapLabel(QString(), directPage);
         linkLabel->setTextInteractionFlags(
             Qt::TextSelectableByMouse);
         linkLabel->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(linkLabel);
+        bLayout->addWidget(linkLabel);
         auto *row = new QHBoxLayout;
         auto *openBtn =
             new QPushButton("生成配对链接", directPage);
@@ -950,7 +842,7 @@ void MainWindow::openSettings(int page) {
         for (auto *btn : {openBtn, copyBtn, closeBtn})
             row->addWidget(btn);
         row->addStretch();
-        dLayout->addLayout(row);
+        bLayout->addLayout(row);
         connect(openBtn, &QPushButton::clicked, this, [this] {
             sendCommand({{"cmd", "pairingLinkOpen"},
                          {"host", ""}});
@@ -986,28 +878,25 @@ void MainWindow::openSettings(int page) {
                         QDateTime::fromSecsSinceEpoch(expiresAt)
                             .toString("yyyy-MM-dd HH:mm:ss");
                 text += routes.isEmpty()
-                    ? "\n链接未带直连/relay 地址：新设备需能"
-                      "从账号目录找到这台电脑"
+                    ? "\n链接未带 relay 地址：先完成注册并"
+                      "重启内置 daemon"
                     : "\n可用路由：" + routes.join("、");
             }
             status->setText(text);
             linkLabel->setText(link);
             linkLabel->setVisible(!link.isEmpty());
-            copyBtn->setEnabled(!link.isEmpty());
-            closeBtn->setEnabled(state == "open");
+            copyBtn->setVisible(!link.isEmpty());
+            closeBtn->setVisible(state == "open");
         };
         refreshPairingLinkUi_ = refreshUi;
         refreshUi();
         auto *note = settings_layout::wrapLabel(
-            "在新设备上打开链接即可配对（直连或 relay 均可，"
-            "不依赖 PIN）。链接 5 分钟内有效、只能用一次，"
-            "连续输错 5 次窗口作废；重新生成会使旧链接失效。"
-            "链接含一次性 secret，不要发给不信任的人。"
-            "生成前需先启用上方 companion host 并重启自有 "
-            "daemon；relay 路由还需完成上方自有身份注册。",
+            "在新设备（Runner15 / 另一台 runner-qt）上打开"
+            "链接即可配对。链接 5 分钟内有效、只能用一次，"
+            "含一次性 secret，不要发给不信任的人。",
             directPage);
         note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
+        bLayout->addWidget(note);
     }
     // runnerd management (boss 2026-12-31): process/IPC
     // status, start (exe-dir copy / official copy / upstream
@@ -1015,14 +904,14 @@ void MainWindow::openSettings(int page) {
     {
         auto *heading = sectionHeading("runnerd 进程", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
-        dLayout->addWidget(heading);
+        oLayout->addWidget(heading);
         auto *status = settings_layout::wrapLabel(
             runnerdStatusText_.isEmpty()
                 ? QStringLiteral("正在检查…")
                 : runnerdStatusText_,
             directPage);
         settingsRunnerdStatus_ = status;
-        dLayout->addWidget(status);
+        oLayout->addWidget(status);
         auto *row = new QHBoxLayout;
         auto *refreshBtn = new QPushButton("刷新状态", directPage);
         auto *startBtn = new QPushButton("启动 runnerd", directPage);
@@ -1038,7 +927,7 @@ void MainWindow::openSettings(int page) {
         row->addWidget(startBtn);
         row->addWidget(restartBtn);
         row->addStretch();
-        dLayout->addLayout(row);
+        oLayout->addLayout(row);
         auto *note = settings_layout::wrapLabel(
             "IPC 应答时保持现有连接逻辑；未运行时优先启动 exe "
             "目录下的 runnerd.exe，缺失时从官方 Runner 安装复制，"
@@ -1046,7 +935,7 @@ void MainWindow::openSettings(int page) {
             "会话，官方 Runner 连接中会被拒绝。",
             directPage);
         note->setForegroundRole(QPalette::Mid);
-        dLayout->addWidget(note);
+        oLayout->addWidget(note);
         refreshRunnerdStatus();
     }
     auto *directTable = new QTableWidget(0, 3, directPage);
@@ -1111,7 +1000,7 @@ void MainWindow::openSettings(int page) {
             });
     unpairRow->addWidget(pairBtn);
     auto *pairNote = settings_layout::wrapLabel(
-        "解除配对 / 账号与线路管理请在官方 Runner 中进行",
+        "选中未配对的在线节点可 PIN 配对",
         directPage);
     pairNote->setForegroundRole(QPalette::Mid);
     unpairRow->addWidget(pairNote);
@@ -1326,7 +1215,8 @@ void MainWindow::openSettings(int page) {
                     saveCustomTables();
                 });
     }
-    // 账户与远程访问：委托状态 + 本机开关 + 节点表。
+    // 账户与远程访问：模式选择（顶）+ 模式区块 + 节点表；
+    // 官方登录表单只在官方模式显示（boss 2027-01-02）。
     auto *account = new QWidget(pages);
     auto *accLayout = new QVBoxLayout(account);
     accLayout->setContentsMargins(20, 16, 20, 16);
@@ -1362,13 +1252,21 @@ void MainWindow::openSettings(int page) {
     if (!remoteError_.isEmpty())
         accRow("最近错误", remoteError_ +
                    "（请在官方 Runner 中检查登录）");
-    accLayout->addLayout(accForm);
+    auto *officialAccountBox = new QWidget(account);
+    auto *officialAccountLayout =
+        new QVBoxLayout(officialAccountBox);
+    officialAccountLayout->setContentsMargins(0, 0, 0, 0);
+    officialAccountLayout->addLayout(accForm);
     auto *accNote = settings_layout::wrapLabel(
         "委托本机官方 Runner 连接远程节点；登录与账户管理请在官方 Runner 中进行。",
         account);
-    accLayout->addWidget(accNote);
+    accNote->setForegroundRole(QPalette::Mid);
+    officialAccountLayout->addWidget(accNote);
+    settingsOfficialAccountBox_ = officialAccountBox;
+    officialAccountBox->setVisible(mode_ != "builtin");
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);
+    accLayout->addWidget(officialAccountBox);
     makeScrollPage(account, settings_logic::kAccountPage);
     // 关于 (version + update + 诊断; shortcuts own page)
     auto *about = new QWidget(pages);

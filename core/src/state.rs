@@ -1,11 +1,13 @@
 //! Persisted RunnerQt settings. One JSON file in the per-user
 //! config dir (0600 on Unix). Never in the repo.
 //!
-//! Delegate-only: RunnerQt has no hub identity of its own in
-//! the GUI process. Persisted core settings are whether the
-//! 本机 node is shown/served, which backend serves it, and
-//! whether the own daemon's companion host (direct/relay,
-//! own_host.rs) is enabled. Legacy companion fields (identity,
+//! Two modes only (boss 2027-01-02): builtin daemon
+//! (local + remote both own, companion host on, official
+//! relay only) or official daemon (local + remote both
+//! delegate). The three persisted fields below are kept
+//! for compatibility but normalized to one mode on load
+//! (see `State::normalize_mode`). Legacy companion fields
+//! (identity,
 //! credential, pairings, routes, direct/delegate toggles) are
 //! recognised on load only so they can be stripped by
 //! migration; they are never read or used.
@@ -95,23 +97,25 @@ pub struct State {
     /// same local pipe, remote nodes are the official Runner's.
     #[serde(default = "default_true")]
     pub local_enabled: bool,
-    /// 本机 backend (Settings -> 账户, default official).
+    /// 本机 backend: derived from the mode (builtin = Own,
+    /// official = Official). Kept as a field so older
+    /// builds/scripts reading state.json keep working.
     #[serde(default)]
     pub backend: Backend,
-    /// Remote backend (P2): official delegate (default) or
-    /// own companion client hosted in own daemon.
+    /// Remote backend: same derivation as `backend`; the
+    /// two are never independent any more.
     #[serde(default)]
     pub remote_backend: Backend,
-    /// Own companion host in the own daemon (Settings ->
-    /// 账户, default off = no direct listener, no relay
-    /// host loop). Read by own_host::maybe_start at daemon
-    /// start; RQ_COMPANION=1/0 overrides. Mirrored to
-    /// QSettings `companion/enabled` by Qt.
+    /// Own companion host in the own daemon: on in builtin
+    /// mode, off in official mode (no Settings toggle).
+    /// Read by own_host::maybe_start at daemon start;
+    /// RQ_COMPANION=1/0 overrides for tests.
     #[serde(default, deserialize_with = "de_tolerant_bool")]
     pub companion_enabled: bool,
-    /// Companion direct listen address "ip:port" (empty =
-    /// relay only, no direct listener). RQ_COMPANION_DIRECT
-    /// overrides. Mirrored to QSettings `companion/direct`.
+    /// Companion direct listen address. Hidden setting:
+    /// official relay only for now (boss 2027-01-02), so
+    /// normalization clears this; RQ_COMPANION_DIRECT can
+    /// still override at daemon start for tests.
     #[serde(default, deserialize_with = "de_tolerant_string")]
     pub companion_direct: String,
     /// Set when the on-disk file existed but could not be read
@@ -149,6 +153,50 @@ pub fn state_path() -> PathBuf {
 }
 
 impl State {
+    /// The one mode (boss 2027-01-02): builtin when either
+    /// backend was own or the companion host was enabled
+    /// (the pre-simplification way to serve this machine
+    /// to other devices -- e.g. registered + companion on
+    /// with both backends still official must not silently
+    /// go offline on upgrade). Otherwise official, which
+    /// is every untouched install's default.
+    pub fn builtin_mode(&self) -> bool {
+        self.backend == Backend::Own
+            || self.remote_backend == Backend::Own
+            || self.companion_enabled
+    }
+
+    /// Apply a mode to the three persisted fields. Builtin:
+    /// local + remote own, companion host on, relay only
+    /// (direct cleared). Official: both delegate,
+    /// companion host off. Enrollment/pairings live in the
+    /// identity store, untouched by mode switches.
+    pub fn apply_mode(&mut self, builtin: bool) {
+        let backend = if builtin {
+            Backend::Own
+        } else {
+            Backend::Official
+        };
+        self.backend = backend;
+        self.remote_backend = backend;
+        self.companion_enabled = builtin;
+        self.companion_direct.clear();
+    }
+
+    /// Normalize a loaded (possibly pre-simplification,
+    /// mixed) state to one mode; returns true when any
+    /// field changed so the caller can persist it.
+    pub fn normalize_mode(&mut self) -> bool {
+        let before = (self.backend, self.remote_backend,
+                      self.companion_enabled,
+                      self.companion_direct.clone());
+        let builtin = self.builtin_mode();
+        self.apply_mode(builtin);
+        before != (self.backend, self.remote_backend,
+                   self.companion_enabled,
+                   self.companion_direct.clone())
+    }
+
     pub fn load() -> Self {
         Self::load_from(&state_path())
     }
@@ -199,7 +247,15 @@ impl State {
                 state
             }
         };
-        if legacy_companion && !state.save_blocked {
+        // Two-mode normalization (boss 2027-01-02): a mixed
+        // pre-simplification state (either backend own, or
+        // companion host on) becomes builtin; untouched
+        // official stays official. Persist once so the GUI,
+        // the daemon and older scripts all read one mode.
+        let mode_changed = !state.save_blocked
+            && state.normalize_mode();
+        if (legacy_companion || mode_changed)
+            && !state.save_blocked {
             if let Err(e) = state.save_to(path) {
                 state.load_error = Some(e);
             }
@@ -413,18 +469,23 @@ mod tests {
         let state = State::load_from(&path);
         assert!(!state.companion_enabled);
         assert_eq!(state.companion_direct, "");
+        // Companion on (pre-simplification) migrates to
+        // builtin mode on load: both backends own, direct
+        // cleared (official relay only), persisted.
         let mut state = State::load_from(&path);
         state.companion_enabled = true;
         state.companion_direct = "0.0.0.0:41920".into();
         state.save_to(&path).unwrap();
         let again = State::load_from(&path);
+        assert!(again.builtin_mode());
         assert!(again.companion_enabled);
-        assert_eq!(again.companion_direct, "0.0.0.0:41920");
+        assert_eq!(again.backend, Backend::Own);
+        assert_eq!(again.remote_backend, Backend::Own);
+        assert_eq!(again.companion_direct, "");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"companion_enabled\": true"),
                 "{text}");
-        assert!(text.contains(
-            "\"companion_direct\": \"0.0.0.0:41920\""), "{text}");
+        assert!(!text.contains("41920"), "{text}");
         // Wrong-typed values degrade to off/empty, never a
         // corrupt-state save block.
         for bad in [
@@ -437,6 +498,52 @@ mod tests {
             assert_eq!(state.companion_direct, "", "{bad}");
             assert!(!state.save_blocked, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_migration_two_modes_only() {
+        let dir = temp_dir("mode");
+        let path = dir.join("state.json");
+        // Untouched official stays official, file not
+        // rewritten into builtin.
+        std::fs::write(&path, br#"{"local_enabled":true}"#)
+            .unwrap();
+        let state = State::load_from(&path);
+        assert!(!state.builtin_mode());
+        assert_eq!(state.backend, Backend::Official);
+        assert_eq!(state.remote_backend, Backend::Official);
+        assert!(!state.companion_enabled);
+        // Either backend own (mixed old state) -> builtin:
+        // both own, companion on, direct cleared, persisted.
+        for mixed in [
+            r#"{"backend":"own"}"#,
+            r#"{"remote_backend":"own"}"#,
+            r#"{"backend":"own","remote_backend":"official","companion_direct":"0.0.0.0:41920"}"#,
+            r#"{"companion_enabled":true}"#,
+        ] {
+            std::fs::write(&path, mixed).unwrap();
+            let state = State::load_from(&path);
+            assert!(state.builtin_mode(), "{mixed}");
+            assert_eq!(state.backend, Backend::Own, "{mixed}");
+            assert_eq!(state.remote_backend, Backend::Own,
+                       "{mixed}");
+            assert!(state.companion_enabled, "{mixed}");
+            assert_eq!(state.companion_direct, "", "{mixed}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("\"backend\": \"own\""),
+                    "{mixed}: {text}");
+            assert!(text.contains(
+                "\"remote_backend\": \"own\""), "{mixed}: {text}");
+        }
+        // apply_mode official turns companion off again;
+        // enrollment/pairings are not in this file at all.
+        let mut state = State::load_from(&path);
+        state.apply_mode(false);
+        assert!(!state.builtin_mode());
+        assert!(!state.companion_enabled);
+        state.save_to(&path).unwrap();
+        assert!(!State::load_from(&path).builtin_mode());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

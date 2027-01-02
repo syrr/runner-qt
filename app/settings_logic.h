@@ -90,14 +90,21 @@ fullShortcuts() {
 }
 
 
-// 本机 backend (own-daemon P3, boss 2027-01-01): which
-// daemon serves the 本机 node. "official" (default, index
-// 0) is the pre-existing delegate path; "own" (index 1)
-// routes 本机 to runner-qt's own --daemon. Remote nodes
-// delegate through the official Runner either way until
-// the companion driver lands. Core state.json is
-// authoritative at startup; QSettings backend/mode mirrors
-// it (written on toggle and on the core settings event).
+// Two modes only (boss 2027-01-02): builtin daemon
+// (index 0, local + remote own, official relay only) or
+// official daemon (index 1, both delegate; retire after
+// builtin is stable). This replaces the separate 本机 /
+// 远程 backend switches and the companion host toggle.
+// Core state.json is authoritative; the core settings
+// event carries `mode`.
+inline int modeIndex(const std::string &mode) {
+    return mode == "builtin" ? 0 : 1;
+}
+inline std::string modeName(int index) {
+    return index == 0 ? "builtin" : "official";
+}
+// Legacy backend names, still used for the QSettings
+// mirrors and localBackendText.
 inline int backendIndex(const std::string &backend) {
     return backend == "own" ? 1 : 0;
 }
@@ -170,9 +177,8 @@ inline std::string enrollmentStatusText(const std::string &state,
             return activated ? "已注册（relay 已暂停）"
                              : "已注册（未激活，relay 已暂停）";
         return activated ? "已注册（已激活）"
-                         : "已注册（未激活：启用 companion host "
-                           "并重启自有 daemon 后首次 relay "
-                           "连接时激活）";
+                         : "已注册（未激活：重启内置 daemon "
+                           "后首次 relay 连接时激活）";
     }
     if (state == "idle" || state.empty()) return "未注册";
     return "未知状态（" + state + "）";

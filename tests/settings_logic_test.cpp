@@ -173,7 +173,15 @@ int main() {
     CHECK(accountUserText("", "boss") == "boss");
     CHECK(accountUserText("boss", "boss") == "boss");
     CHECK(accountUserText("", "") == "");
-    // 本机 backend switch (own-daemon P3).
+    // Two modes only (boss 2027-01-02).
+    CHECK(modeIndex("builtin") == 0);
+    CHECK(modeIndex("official") == 1);
+    CHECK(modeIndex("") == 1);
+    CHECK(modeIndex("bogus") == 1);
+    CHECK(modeName(0) == "builtin");
+    CHECK(modeName(1) == "official");
+    CHECK(modeName(7) == "official");
+    // Legacy backend names (QSettings mirrors).
     CHECK(backendIndex("official") == 0);
     CHECK(backendIndex("own") == 1);
     CHECK(backendIndex("") == 0);

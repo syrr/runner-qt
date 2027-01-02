@@ -61,17 +61,19 @@
 - 两台 Windows 机器（或一台 + HP 等现有 host），装**同一 CI
   artifact** 的 runner-qt.exe；脚本 env.txt 记录 sha256，两边
   对不上先停，不要在版本不一致下测协议。
-- host 机：own daemon 已运行且 companion 已启用
-  （Settings → 账户；或 daemon 启动前设 `RQ_COMPANION=1`、
-  `RQ_COMPANION_DIRECT=<ip:port>`）。**companion 设置在 daemon
-  启动时读**，改完必须重启 daemon。直连地址填具体 LAN/Tailscale
-  地址，不要想当然填 `0.0.0.0` 后还指望 welcome 广告正确端点
-  ——welcome 广告的 lan 端点就是这个地址的 ip:port。
+- host 机：Settings → 账户切到**内置 daemon** 模式
+  （companion host 随模式启用、只走官方 relay；boss
+  2027-01-02 两模式简化，自建 relay/直连设置已隐藏），
+  然后重启内置 daemon 使其生效。直连路由测试仍可用
+  daemon 启动前设 `RQ_COMPANION_DIRECT=<ip:port>` 覆盖
+  （填具体 LAN/Tailscale 地址，不要填 `0.0.0.0` 后还
+  指望 welcome 广告正确端点——welcome 广告的 lan 端点
+  就是这个地址的 ip:port）。
 - relay 路由另需：host 与 client 两边都已 enrollment 到同一账号
   （各自独立身份，账号里多两台电脑），host 已设 6 位 PIN。
   enrollment 流程/UI 不在本文范围；未 enrollment 时目录为空/
   `noCredential` 是预期，不是 P2 client 的 bug。
-- client 机：关闭 runner-qt GUI，或先把 GUI 远程后端切到 own。
+- client 机：关闭 runner-qt GUI，或先把 GUI 切到内置 daemon 模式。
   脚本经 pipe 发 `setRemoteBackend own` 只切 daemon 运行时状态、
   不改持久化设置；GUI 还在 delegate 时两条路并存，通知重复、
   controller 抢夺都会污染结论。

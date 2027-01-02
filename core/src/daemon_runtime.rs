@@ -1234,7 +1234,7 @@ impl Runtime {
                 }
                 None => self.send_error_host(
                     origin, host, &name, "remoteBackendOff",
-                    "远程后端未启用：自有 daemon companion client 未运行（设置 → 账户）"),
+                    "内置 daemon 模式未启用：companion client 未运行（设置 → 账户切到内置 daemon）"),
             }
             return false;
         }

@@ -1032,10 +1032,16 @@ private:
     // from hostState events / delegate activeRoute.
     QMap<QString, QString> hostRoutes_, hostRouteEndpoints_;
     bool localEnabled_ = true; // 本机 node (core state)
-    // 本机 backend: "official" (default) | "own" (core
-    // state, mirrored to QSettings backend/mode).
+    // Mode (boss 2027-01-02): "builtin" | "official"
+    // (default), from the core settings event. backend_ /
+    // remoteBackend_ are its derivation ("own"/"official"),
+    // kept for routing decisions in the GUI.
+    QString mode_ = "official";
     QString backend_ = "official";
     QString remoteBackend_ = "official";
+    // Official-mode account form box (Settings 账户 page,
+    // while open); hidden in builtin mode.
+    QPointer<QWidget> settingsOfficialAccountBox_;
     QTableWidget *directTable_ = nullptr; // Settings 账户 page, while open
     QStringList directTableHosts_;
     // Rebuilds account node rows from orderedHosts() (same node

@@ -334,6 +334,8 @@ void MainWindow::onEvent(const QJsonObject &ev) {
     QString host = ev["host"].toString();
     if (type == "settings") {
         localEnabled_ = ev["localEnabled"].toBool(true);
+        if (ev.contains("mode"))
+            mode_ = ev["mode"].toString("official");
         if (ev.contains("backend")) {
             backend_ = ev["backend"].toString("official");
             // Mirror core state to QSettings (core is
