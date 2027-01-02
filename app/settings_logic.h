@@ -177,8 +177,8 @@ inline std::string enrollmentStatusText(const std::string &state,
             return activated ? "已注册（relay 已暂停）"
                              : "已注册（未激活，relay 已暂停）";
         return activated ? "已注册（已激活）"
-                         : "已注册（未激活：重启内置 daemon "
-                           "后首次 relay 连接时激活）";
+                         : "已注册（未激活：正在连接 relay "
+                           "激活，稍候刷新）";
     }
     if (state == "idle" || state.empty()) return "未注册";
     return "未知状态（" + state + "）";

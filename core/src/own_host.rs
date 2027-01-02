@@ -46,6 +46,84 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
+/// Parse an RFC 3339 timestamp (`2027-01-02T15:24:00Z`,
+/// optional fractional seconds / numeric offset) to Unix
+/// seconds. `None` on anything malformed -- callers must
+/// not expire an enrollment on an unparseable claim.
+fn parse_rfc3339_secs(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':' || b[16] != b':'
+    {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let part = s.get(from..from + len)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, min, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day)
+        || hour > 23 || min > 59 || sec > 60
+    {
+        return None;
+    }
+    // Offset: Z, or ±HH:MM after optional fractional secs.
+    let rest = &s[19..];
+    let rest = match rest.strip_prefix('.') {
+        Some(frac) => {
+            let digits = frac.bytes()
+                .take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 { return None; }
+            &frac[digits..]
+        }
+        None => rest,
+    };
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if oh > 23 || om > 59 { return None; }
+        let v = oh * 3600 + om * 60;
+        if rest.starts_with('-') { -v } else { v }
+    } else {
+        return None;
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec
+        - offset_secs;
+    u64::try_from(secs).ok()
+}
+
+/// Upstream expire semantics (02 §3.2, machine.rs
+/// `expire`): an enrollment that never activated by
+/// `claimExpiresAt` is dead -- hub deletes the host, the
+/// local record must go too. Activated enrollments never
+/// expire this way; unparseable claims never expire.
+fn claim_expired(view: &EnrollmentView, now: u64) -> bool {
+    !view.activated
+        && parse_rfc3339_secs(&view.claim_expires_at)
+            .is_some_and(|claim| now >= claim)
+}
+
+const CLAIM_EXPIRED_NOTICE: &str =
+    "注册未在期限内激活，hub 已删除这台电脑，本地注册已清除。请重新注册（确认账号后会自动连接 relay 激活，不要等重启）";
+
 struct RuntimeChannel { runtime: Arc<Runtime>, id: u64, rx: Receiver<Arc<Vec<u8>>> }
 impl HostChannel for RuntimeChannel {
     fn overview(&mut self) -> Result<Value, BackendError> { Ok(self.runtime.overview_value()) }
@@ -465,6 +543,13 @@ struct Shared {
     enroll: Mutex<EnrollState>,
     /// Link-pairing window shared with StoreTrust.
     link: Arc<Mutex<LinkWindow>>,
+    /// Last relay/activation failure notice. Kept so an
+    /// `enrollmentStatus` re-query (Settings page show)
+    /// replays it instead of overwriting the one-shot
+    /// broadcast with a clean status -- that overwrite is
+    /// how the 2027-01-02 activation failure stayed
+    /// invisible. Cleared on activation / fresh start.
+    last_notice: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -516,26 +601,25 @@ impl Shared {
             // state so an open Settings page flips from
             // 未激活 to 已激活 without a manual refresh.
             let shared2 = shared.clone();
+            let shared3 = shared.clone();
             let on_activated: Arc<dyn Fn() + Send + Sync> =
                 Arc::new(move || {
+                    *shared.last_notice.lock().unwrap() = None;
                     shared.broadcast_enrollment_status();
                     shared.runtime.refresh_remote_directory();
                 });
             // Relay connect failures were eprintln-only
             // (invisible in GUI; hub stayed offline with
-            // no reason). Surface the stage + next action
-            // on the enrollment event; run_host dedupes
+            // no reason). Persist as last_notice so status
+            // re-queries replay it; run_host dedupes
             // repeats so reconnect backoff cannot spam.
+            // `detail` carries its own next action.
             let on_relay_error: Arc<dyn Fn(String) + Send + Sync> =
                 Arc::new(move |detail| {
-                    let mut event =
-                        shared2.enrollment_status_event();
-                    event["error"] = json!(format!(
-                        "companion host relay 连接失败：{detail}。\
-                         未激活前 hub 显示 offline；检查网络后\
-                         重启自有 daemon，仍失败请注销后重新注册"
-                    ));
-                    shared2.broadcast_enrollment(event);
+                    *shared2.last_notice.lock().unwrap() =
+                        Some(format!(
+                            "companion host relay 连接失败：{detail}"));
+                    shared2.broadcast_enrollment_status();
                 });
             if let Err(e) = run_host(
                 runtime, stop, relay_stop, direct, store, link,
@@ -543,6 +627,10 @@ impl Shared {
             {
                 eprintln!("[runner-qt companion] {e}");
             }
+            // Relay loop parked (401/403/4001/4003): allow
+            // a later confirm/resume to start it again
+            // instead of ensure_host no-opping forever.
+            shared3.inner.lock().unwrap().host_started = false;
         });
         Ok(())
     }
@@ -594,10 +682,27 @@ impl Shared {
                 return enrollment_event("signingOut");
             }
         }
-        match self.store() {
+        let mut expired_notice = false;
+        let mut event = match self.store() {
             Ok(store) => {
-                let store = store.lock().unwrap();
+                let mut store = store.lock().unwrap();
                 match store.enrollment() {
+                    // Claim window passed without activation:
+                    // hub already deleted the host (upstream
+                    // `expire`, 02 §3.2). Clear the stale
+                    // local record so status prompts
+                    // re-register instead of "已注册（未激活）"
+                    // forever (boss HP, 2027-01-02).
+                    Some(view) if claim_expired(&view, now_secs()) => {
+                        let _ = store.delete_enrollment();
+                        expired_notice = true;
+                        enrollment_idle_event(
+                            store.host_identity()
+                                .map(|id| id.fingerprint)
+                                .as_ref()
+                                .map(|fp| fp.as_str()),
+                            None)
+                    }
                     Some(view) => {
                         enrollment_enrolled_event(&view, None)
                     }
@@ -611,7 +716,21 @@ impl Shared {
             }
             Err(e) => enrollment_error_event(&format!(
                 "读取自有身份失败：{}", redact(&e))),
+        };
+        if expired_notice {
+            *self.last_notice.lock().unwrap() =
+                Some(CLAIM_EXPIRED_NOTICE.to_string());
         }
+        // Replay the last relay/activation failure: a
+        // status re-query must not erase it.
+        if event.get("error").is_none() {
+            if let Some(notice) =
+                self.last_notice.lock().unwrap().clone()
+            {
+                event["error"] = json!(notice);
+            }
+        }
+        event
     }
 
     fn broadcast_enrollment_status(&self) {
@@ -776,6 +895,9 @@ impl Shared {
     }
 
     fn start_enrollment(self: &Arc<Self>, origin_raw: Option<&str>) {
+        // Expire a stale unactivated enrollment first so
+        // re-registering is not blocked by its record.
+        let _ = self.enrollment_status_event();
         let origin = match origin_raw {
             Some(raw) if !raw.trim().is_empty() => {
                 match Origin::parse(raw.trim()) {
@@ -842,6 +964,7 @@ impl Shared {
             (generation, cancel)
         };
         self.relay_stop.store(false, Ordering::SeqCst);
+        *self.last_notice.lock().unwrap() = None;
         self.broadcast_enrollment(enrollment_event("starting"));
         let shared = self.clone();
         std::thread::spawn(move || {
@@ -929,10 +1052,18 @@ impl Shared {
             self.broadcast_enrollment_status();
             return;
         }
-        // Unpause: the relay host loop (if companion
-        // host is running) picks the enrollment up and
-        // the first welcome marks it activated.
+        // Unpause AND start the relay host loop now:
+        // claimExpiresAt is a short window (upstream test
+        // fixture: 12 min), so activation must not wait
+        // for a daemon restart / companion toggle --
+        // that wait is what let boss's claim lapse
+        // (2027-01-02). First welcome marks activated.
+        *self.last_notice.lock().unwrap() = None;
         let mut error = None;
+        if let Err(e) = self.ensure_host() {
+            error = Some(format!(
+                "确认账号后启动 relay 失败：{}", redact(&e)));
+        }
         match self.store() {
             Ok(store) => {
                 if let Err(e) = store.lock().unwrap()
@@ -1460,6 +1591,7 @@ pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
         relay_stop: Arc::new(AtomicBool::new(false)),
         enroll: Mutex::new(EnrollState::default()),
         link: Arc::new(Mutex::new(LinkWindow::default())),
+        last_notice: Mutex::new(None),
     });
     {
         let shared = shared.clone();
@@ -1535,6 +1667,15 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
         let Some(enr) = enrollment else {
             std::thread::sleep(Duration::from_secs(1)); continue;
         };
+        if claim_expired(&enr, now_secs()) {
+            // Upstream expire: delete local record, prompt
+            // re-register. Checked before paused: a paused
+            // (unconfirmed) claim lapses too.
+            let _ = store.lock().unwrap().delete_enrollment();
+            on_relay_error(CLAIM_EXPIRED_NOTICE.to_string());
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         if enr.paused || relay_stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1)); continue;
         }
@@ -1563,7 +1704,34 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
             }
             Err(e) => {
                 eprintln!("[runner-qt companion] relay connect {e}");
-                let detail = redact(&e.to_string());
+                // Upgrade 401/403 = credential dead (upstream
+                // Stopped Removed/UpdateRequired): never
+                // silent-retry. Unactivated means the claim
+                // lapsed / hub deleted the host: clear the
+                // record and prompt re-register. Activated:
+                // keep the record, park the loop (manual
+                // retry via confirm/resume/restart).
+                if let TransportError::UpgradeRejected {
+                    status: status @ (401 | 403), ..
+                } = e {
+                    if enr.activated {
+                        on_relay_error(format!(
+                            "hub 拒绝 relay 连接（HTTP {status}），\
+                             注册可能已被移除或需要更新 RunnerQt；\
+                             已停止重试，处理后重启内置 daemon"));
+                    } else {
+                        let _ = store.lock().unwrap()
+                            .delete_enrollment();
+                        on_relay_error(format!(
+                            "hub 拒绝 relay 连接（HTTP {status}）：\
+                             {CLAIM_EXPIRED_NOTICE}"));
+                    }
+                    break;
+                }
+                let detail = format!(
+                    "{}。未激活前 hub 显示 offline；检查网络，\
+                     仍失败请注销后重新注册",
+                    redact(&e.to_string()));
                 if last_relay_error.as_deref() != Some(&detail) {
                     last_relay_error = Some(detail.clone());
                     on_relay_error(detail);
@@ -1589,7 +1757,8 @@ mod tests {
     use super::{
         enrollment_awaiting_event, enrollment_confirming_event,
         enrollment_enrolled_event, enrollment_idle_event,
-        enrollment_start_error, host_info, parse_reg_sz,
+        claim_expired, enrollment_start_error, host_info,
+        parse_reg_sz, parse_rfc3339_secs,
         windows_version, EnrollState, LinkWindow, Shared,
         SharedInner, StoreTrust,
     };
@@ -1621,6 +1790,7 @@ mod tests {
             relay_stop: Arc::new(AtomicBool::new(false)),
             enroll: Mutex::new(EnrollState::default()),
             link: Arc::new(Mutex::new(LinkWindow::default())),
+            last_notice: Mutex::new(None),
         });
         (shared, dir)
     }
@@ -1671,6 +1841,7 @@ mod tests {
             relay_stop: Arc::new(AtomicBool::new(false)),
             enroll: Mutex::new(EnrollState::default()),
             link: Arc::new(Mutex::new(LinkWindow::default())),
+            last_notice: Mutex::new(None),
         };
         // One store Arc shared by every caller (host +
         // client), opened lazily.
@@ -1869,6 +2040,61 @@ mod tests {
         assert_eq!(parse_reg_sz(reg, "CurrentBuildNumber")
                    .unwrap(), "19045");
         assert!(parse_reg_sz(reg, "DisplayVersion").is_none());
+    }
+
+    #[test]
+    fn claim_expiry_clears_stale_enrollment() {
+        // RFC 3339 parsing: Z, offset, fractional, junk.
+        assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00Z"),
+                   Some(0));
+        assert_eq!(
+            parse_rfc3339_secs("2027-01-02T15:24:00+08:00"),
+            parse_rfc3339_secs("2027-01-02T07:24:00Z"));
+        assert_eq!(
+            parse_rfc3339_secs("2027-01-02T07:24:00.500Z"),
+            parse_rfc3339_secs("2027-01-02T07:24:00Z"));
+        assert_eq!(parse_rfc3339_secs("x"), None);
+        assert_eq!(parse_rfc3339_secs("2027-13-02T07:24:00Z"),
+                   None);
+
+        // Boss HP 2027-01-02: registered, never activated,
+        // claim lapsed, hub deleted the node, local status
+        // stayed 已注册（未激活）. Status must expire it.
+        let (shared, dir) = test_shared("claim-expired");
+        let origin = Origin::parse("http://127.0.0.1:1").unwrap();
+        {
+            let store = shared.store().unwrap();
+            let mut store = store.lock().unwrap();
+            store.load_or_create_host_identity(1).unwrap();
+            let approved = ApprovedEnrollment {
+                host_id: "host-1".into(),
+                relay_url: origin.relay_host_url(),
+                account: Account {
+                    username: "boss".into(),
+                    display_name: "Boss".into(),
+                },
+                claim_expires_at: "2020-01-01T00:00:00Z".into(),
+            };
+            let credential = format!("rhc_{}", "a".repeat(43));
+            store.store_enrollment_paused(
+                &origin, &approved, &credential, false, false)
+                .unwrap();
+            let view = store.enrollment().unwrap();
+            assert!(claim_expired(&view, super::now_secs()));
+        }
+        let event = shared.enrollment_status_event();
+        assert_eq!(event["state"], "idle", "{event}");
+        assert!(event["error"].as_str().unwrap()
+            .contains("重新注册"), "{event}");
+        // Notice replays on re-query, record stays gone.
+        let event = shared.enrollment_status_event();
+        assert_eq!(event["state"], "idle");
+        assert!(event["error"].as_str().unwrap()
+            .contains("重新注册"));
+        let store = shared.store().unwrap();
+        assert!(store.lock().unwrap().enrollment().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
