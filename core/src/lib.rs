@@ -13,6 +13,12 @@
 pub mod daemon;
 #[allow(dead_code)]
 pub mod hub;
+#[allow(dead_code)]
+pub mod crypto;
+#[allow(dead_code)]
+pub mod daemon_platform;
+#[allow(dead_code)]
+pub mod transport;
 mod local;
 pub use local::term;
 mod state;
