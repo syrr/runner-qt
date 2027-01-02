@@ -118,6 +118,16 @@ impl LaunchSpec {
         lower.ends_with(".bat") || lower.ends_with(".cmd")
     }
 
+    /// `.ps1` likewise cannot be CreateProcess'd directly
+    /// (os error 193, "%1 is not a valid Win32
+    /// application"). It reaches here when PATHEXT contains
+    /// `.PS1` (boss's pi is `pi.ps1` only) or the preset
+    /// names the script explicitly; wrap it in
+    /// `powershell.exe -File` instead of failing.
+    pub fn is_powershell_program(&self) -> bool {
+        self.program.to_ascii_lowercase().ends_with(".ps1")
+    }
+
     /// Windows command line for CreateProcess. Pure string
     /// work so it is unit-testable off Windows; the ConPTY
     /// layer feeds the result to CreateProcessW verbatim.
@@ -143,6 +153,24 @@ impl LaunchSpec {
                 parts.push(format!("\"{inner}\""));
             } else {
                 parts.push(inner);
+            }
+        } else if self.is_powershell_program() {
+            // -ExecutionPolicy Bypass: the shim is the
+            // user's own installed script; the machine
+            // policy must not silently block pi startup.
+            // No -NoExit: when pi exits the session ends,
+            // same as the .cmd shim.
+            parts.push("powershell.exe".to_string());
+            parts.push("-NoProfile".to_string());
+            parts.push("-ExecutionPolicy".to_string());
+            parts.push("Bypass".to_string());
+            parts.push("-File".to_string());
+            parts.push(quote_windows_arg(&self.program));
+            for arg in &self.args {
+                parts.push(quote_windows_arg(arg));
+            }
+            if !self.args_tail.trim().is_empty() {
+                parts.push(self.args_tail.trim().to_string());
             }
         } else {
             parts.push(quote_windows_arg(&self.program));
@@ -1870,6 +1898,23 @@ mod tests {
             "\"C:\\Program Files\\pi.exe\" \"say \\\"hi\\\"\" trail\\"
         );
         assert_eq!(quote_windows_arg(""), "\"\"");
+        // .ps1 shim (PATHEXT=.PS1, boss's pi): powershell
+        // -File wrapper, never a bare CreateProcess (193).
+        let mut spec =
+            LaunchSpec::new("C:\\Users\\kizi\\.pi\\agent\\bin\\pi.ps1");
+        spec.args = vec!["--model".into(), "a b".into()];
+        assert!(spec.is_powershell_program());
+        assert_eq!(
+            spec.windows_command_line(),
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \
+             C:\\Users\\kizi\\.pi\\agent\\bin\\pi.ps1 --model \"a b\""
+        );
+        let spec = LaunchSpec::new("C:\\Program Files\\pi.PS1");
+        assert_eq!(
+            spec.windows_command_line(),
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \
+             \"C:\\Program Files\\pi.PS1\""
+        );
     }
 
     #[test]

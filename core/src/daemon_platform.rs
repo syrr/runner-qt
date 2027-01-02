@@ -272,7 +272,8 @@ pub fn resolve_program(
 /// `launch` with `program` replaced by its resolved path,
 /// so `LaunchSpec::windows_command_line` sees the real
 /// extension and applies the `cmd.exe /d /c` batch wrapper
-/// for `.bat`/`.cmd` shims (plan §3.4 step 2).
+/// for `.bat`/`.cmd` shims and the `powershell.exe -File`
+/// wrapper for `.ps1` shims (plan §3.4 step 2).
 pub fn resolved_launch(launch: &LaunchSpec, resolved_program: &str) -> LaunchSpec {
     let mut launch = launch.clone();
     launch.program = resolved_program.to_string();
@@ -477,7 +478,7 @@ mod imp {
         GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION,
-        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -697,6 +698,19 @@ mod imp {
 
             let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
             startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            // STARTF_USESTDHANDLES with NULL hStd* (zeroed
+            // above): without it, when the daemon's own
+            // stdio is redirected to a non-console handle
+            // (log file, service, test script), Windows
+            // clones the parent's std handles into the
+            // console child despite bInheritHandles=0, and
+            // child text output bypasses the pseudoconsole
+            // into the daemon's stdout -- PTY stream sees
+            // only VT redraws/title, OSC records never
+            // arrive. NULL handles make console init bind
+            // the pseudoconsole as stdio (Windows Terminal
+            // / node-pty do the same). P0真机 2027-01-02.
+            startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
             startup.lpAttributeList = attr_list;
 
             let mut command_line = wide(&launch.windows_command_line());
@@ -713,7 +727,11 @@ mod imp {
                 ))
             };
             let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-            check(unsafe {
+            // Name the resolved program on failure: the raw
+            // OS error alone ("%1 is not a valid Win32
+            // application", os error 193 for a bare .ps1)
+            // does not say which file was attempted.
+            let spawn_result = check(unsafe {
                 CreateProcessW(
                     ptr::null(),
                     command_line.as_mut_ptr(),
@@ -728,6 +746,12 @@ mod imp {
                     cwd_wide.as_ptr(),
                     &startup.StartupInfo,
                     &mut process_info,
+                )
+            });
+            spawn_result.map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("启动 {} 失败：{err}", launch.program),
                 )
             })?;
             drop(attr_guard);
@@ -1334,9 +1358,20 @@ mod tests {
             resolve_program("pi", Some(r"C:\tools;C:\npm"), None, exists).as_deref(),
             Some(r"C:\tools\pi.exe")
         );
-        // .ps1 is not in the default PATHEXT: a ps1-only pi
-        // does not resolve (plan §7.1, needs a powershell
-        // wrapper decision, not a silent guess).
+        // .ps1 is not in the default PATHEXT, but boss's
+        // PATHEXT contains .PS1 and his pi is pi.ps1 only:
+        // it resolves, and windows_command_line wraps it
+        // in powershell -File (never bare CreateProcess).
+        assert_eq!(
+            resolve_program(
+                "pi",
+                Some(r"C:\npm"),
+                Some(".COM;.EXE;.BAT;.CMD;.PS1"),
+                |c| c == r"C:\npm\pi.ps1",
+            )
+            .as_deref(),
+            Some(r"C:\npm\pi.ps1")
+        );
         assert_eq!(
             resolve_program("pi.ps1", Some(r"C:\npm"), None, exists).as_deref(),
             Some(r"C:\npm\pi.ps1")
@@ -1401,6 +1436,12 @@ mod tests {
         assert_eq!(
             resolved.windows_command_line(),
             r"C:\Windows\System32\cmd.exe /k init.bat"
+        );
+        // Resolved .ps1 shim gets the powershell wrapper.
+        let resolved = resolved_launch(&launch, r"C:\Users\kizi\.pi\agent\bin\pi.ps1");
+        assert_eq!(
+            resolved.windows_command_line(),
+            r"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\kizi\.pi\agent\bin\pi.ps1"
         );
     }
 
