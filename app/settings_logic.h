@@ -80,6 +80,24 @@ fullShortcuts() {
 }
 
 
+// 本机 backend (own-daemon P3, boss 2027-01-01): which
+// daemon serves the 本机 node. "official" (default, index
+// 0) is the pre-existing delegate path; "own" (index 1)
+// routes 本机 to runner-qt's own --daemon. Remote nodes
+// delegate through the official Runner either way until
+// the companion driver lands. Core state.json is
+// authoritative at startup; QSettings backend/mode mirrors
+// it (written on toggle and on the core settings event).
+inline int backendIndex(const std::string &backend) {
+    return backend == "own" ? 1 : 0;
+}
+inline std::string backendName(int index) {
+    return index == 1 ? "own" : "official";
+}
+inline std::string localBackendText(const std::string &backend) {
+    return backend == "own" ? "自有 daemon" : "本地进程";
+}
+
 // Account page (boss 2026-12-31): current user + login status
 // from daemon remote_status, read-only (delegate: qt holds no
 // credential, management stays in official Runner). Login

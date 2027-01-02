@@ -998,6 +998,9 @@ private:
     // from hostState events / delegate activeRoute.
     QMap<QString, QString> hostRoutes_, hostRouteEndpoints_;
     bool localEnabled_ = true; // 本机 node (core state)
+    // 本机 backend: "official" (default) | "own" (core
+    // state, mirrored to QSettings backend/mode).
+    QString backend_ = "official";
     QTableWidget *directTable_ = nullptr; // Settings 账户 page, while open
     QStringList directTableHosts_;
     // Rebuilds account node rows from orderedHosts() (same node

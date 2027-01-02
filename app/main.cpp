@@ -333,6 +333,15 @@ void MainWindow::onEvent(const QJsonObject &ev) {
     QString host = ev["host"].toString();
     if (type == "settings") {
         localEnabled_ = ev["localEnabled"].toBool(true);
+        if (ev.contains("backend")) {
+            backend_ = ev["backend"].toString("official");
+            // Mirror core state to QSettings (core is
+            // authoritative at startup; this keeps the
+            // user-visible setting in sync).
+            QSettings mirror;
+            if (mirror.value("backend/mode").toString() != backend_)
+                mirror.setValue("backend/mode", backend_);
+        }
         refreshDirectTable();
         refreshSessionUi();
     } else if (type == "nodes") {
@@ -2581,11 +2590,15 @@ bool MainWindow::ensureConnected(const QString &host) {
         // Self node == 本机 while local is on.
         if (hostStates_.value("local") == "connected")
             return true;
-        showToast("本地 Runner 未运行，请打开官方 Runner 后重试");
+        showToast(backend_ == "own"
+            ? "自有 daemon 未运行，正在启动，请稍后重试"
+            : "本地 Runner 未运行，请打开官方 Runner 后重试");
         return false;
     }
     if (host == "local") {
-        showToast("本地 Runner 未运行，请打开官方 Runner 后重试");
+        showToast(backend_ == "own"
+            ? "自有 daemon 未运行，正在启动，请稍后重试"
+            : "本地 Runner 未运行，请打开官方 Runner 后重试");
         return false;
     }
     if (hostOnline_.value(host)) {
@@ -3138,7 +3151,9 @@ void MainWindow::selectNode(const QString &hostIn) {
     QString name = hostNames_.value(host);
     if (!hostOnline_.value(host)) {
         showToast(host == "local"
-                      ? "本地 Runner 未运行，请打开官方 Runner"
+                      ? (backend_ == "own"
+                             ? "自有 daemon 未运行，正在启动"
+                             : "本地 Runner 未运行，请打开官方 Runner")
                       : "节点离线：" + name);
         return;
     }

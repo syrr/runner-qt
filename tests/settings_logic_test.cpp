@@ -158,6 +158,16 @@ int main() {
     CHECK(accountUserText("", "boss") == "boss");
     CHECK(accountUserText("boss", "boss") == "boss");
     CHECK(accountUserText("", "") == "");
+    // 本机 backend switch (own-daemon P3).
+    CHECK(backendIndex("official") == 0);
+    CHECK(backendIndex("own") == 1);
+    CHECK(backendIndex("") == 0);
+    CHECK(backendIndex("bogus") == 0);
+    CHECK(backendName(0) == "official");
+    CHECK(backendName(1) == "own");
+    CHECK(backendName(7) == "official");
+    CHECK(localBackendText("own") == "自有 daemon");
+    CHECK(localBackendText("official") == "本地进程");
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

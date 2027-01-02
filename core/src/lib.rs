@@ -9,6 +9,14 @@
 //! own remote_* client under a strict allowlist. Hub account,
 //! sign-in (including 401s) and trust management therefore
 //! belong to the official Runner, never to this process.
+//!
+//! Own-daemon backend (boss 2027-01-01, P3): the 本机 backend
+//! setting (state::Backend, default official = the above,
+//! unchanged) can switch host "local" to runner-qt's own
+//! `--daemon` (own_client.rs, connect-or-spawn). Remote
+//! nodes still delegate through the official pipe until the
+//! companion host/client driver lands; switching backend
+//! never stops either daemon or its sessions.
 #[allow(dead_code)]
 pub mod daemon;
 #[allow(dead_code)]
@@ -21,6 +29,7 @@ pub mod daemon_platform;
 pub mod transport;
 #[allow(dead_code)]
 pub mod daemon_runtime;
+mod own_client;
 mod local;
 pub use local::term;
 mod state;
@@ -144,6 +153,7 @@ struct Core {
     // dropped past the cap.
     pending_events: std::collections::VecDeque<Value>,
     local_tx: Option<std::sync::mpsc::Sender<local::LocalCmd>>,
+    own_tx: Option<std::sync::mpsc::Sender<own_client::OwnCmd>>,
 }
 
 static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
@@ -154,6 +164,7 @@ fn core() -> &'static Mutex<Core> {
         callback: None,
         pending_events: std::collections::VecDeque::new(),
         local_tx: None,
+        own_tx: None,
     }))
 }
 
@@ -185,19 +196,110 @@ pub fn emit(event: Value) {
 }
 
 fn ensure_local() {
-    let (tx, rx, enabled) = {
+    let (tx, rx, enabled, suppressed) = {
         let mut guard = core().lock().unwrap();
         if guard.local_tx.is_some() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         guard.local_tx = Some(tx.clone());
-        (tx, rx, guard.state.local_enabled)
+        (tx, rx, guard.state.local_enabled,
+         guard.state.backend == state::Backend::Own)
     };
     // The sender clone lets the pipe reader thread post frames
     // into the same channel as UI commands (one blocking wait,
     // no 250 ms command-drain poll on the input path). The pipe
     // always runs: delegate remote access needs it even when
     // the 本机 node itself is toggled off.
-    std::thread::spawn(move || local::local_thread(rx, tx, enabled));
+    std::thread::spawn(move ||
+        local::local_thread(rx, tx, enabled, suppressed));
+}
+
+/// Spawn the own-daemon client thread on first use (backend
+/// own at startup or switched to later). It parks while
+/// inactive, so spawning once and gating via SetActive is
+/// the whole lifecycle.
+fn ensure_own() {
+    let (tx, rx, active) = {
+        let mut guard = core().lock().unwrap();
+        if guard.own_tx.is_some() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        guard.own_tx = Some(tx.clone());
+        let active = guard.state.backend == state::Backend::Own
+            && guard.state.local_enabled;
+        (tx, rx, active)
+    };
+    std::thread::spawn(move || own_client::own_thread(rx, tx, active));
+}
+
+/// Pure routing decision for one rq command: which backend
+/// serves it. Host "local" (or absent host, the local
+/// default in local.rs) goes to the own daemon when that
+/// backend is selected, except setLocalPalette, which
+/// always writes the official daemon (theme-sync ruling;
+/// keeps switch-back consistent). refreshNodes goes to
+/// both: delegate directory from the official pipe, 本机
+/// overview from whichever backend serves it. Remote hosts
+/// always delegate (companion driver not landed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Official,
+    Own,
+    Both,
+}
+
+pub(crate) fn route_command(backend: state::Backend,
+                            cmd: &Value) -> Route {
+    if backend != state::Backend::Own {
+        return Route::Official;
+    }
+    match cmd["cmd"].as_str().unwrap_or("") {
+        "refreshNodes" => Route::Both,
+        "setLocalPalette" => Route::Official,
+        _ => {
+            let host = cmd["host"].as_str().unwrap_or("local");
+            if host == "local" || host.is_empty() {
+                Route::Own
+            } else {
+                Route::Official
+            }
+        }
+    }
+}
+
+fn send_own(cmd: Value) {
+    ensure_own();
+    let tx = { core().lock().unwrap().own_tx.clone() };
+    if let Some(tx) = tx { let _ = tx.send(own_client::OwnCmd::Cmd(cmd)); }
+}
+
+/// Push the current backend/local-enabled gate to both
+/// threads after either setting changes. The own client
+/// announces 本机 disconnected only when 本机 itself is
+/// off; on a switch back to official the official thread
+/// announces connected and a racing own "disconnected"
+/// would overwrite it.
+fn sync_backend_gate() {
+    let (backend, local_enabled) =
+        with_state(|s| (s.backend, s.local_enabled));
+    ensure_local();
+    if backend == state::Backend::Own {
+        ensure_own();
+    }
+    let local_tx = { core().lock().unwrap().local_tx.clone() };
+    if let Some(tx) = local_tx {
+        let _ = tx.send(local::LocalCmd::SetSuppressed(
+            backend == state::Backend::Own));
+    }
+    let own_tx = { core().lock().unwrap().own_tx.clone() };
+    if let Some(tx) = own_tx {
+        let active = backend == state::Backend::Own && local_enabled;
+        let down_message = if !active && !local_enabled {
+            Some("本机节点已关闭".to_string())
+        } else {
+            None
+        };
+        let _ = tx.send(own_client::OwnCmd::SetActive {
+            active, down_message });
+    }
 }
 
 fn send_local(cmd: Value) {
@@ -206,9 +308,24 @@ fn send_local(cmd: Value) {
     if let Some(tx) = tx { let _ = tx.send(local::LocalCmd::Cmd(cmd)); }
 }
 
+/// Route one command per route_command (see its doc).
+fn send_routed(cmd: Value) {
+    let backend = with_state(|s| s.backend);
+    match route_command(backend, &cmd) {
+        Route::Official => send_local(cmd),
+        Route::Own => send_own(cmd),
+        Route::Both => {
+            send_local(cmd.clone());
+            send_own(cmd);
+        }
+    }
+}
+
 fn emit_settings() {
-    let local_enabled = with_state(|s| s.local_enabled);
-    emit(json!({"event":"settings","localEnabled":local_enabled}));
+    let (local_enabled, backend) =
+        with_state(|s| (s.local_enabled, s.backend));
+    emit(json!({"event":"settings","localEnabled":local_enabled,
+                "backend":backend.as_str()}));
 }
 
 /// Input fast path: raw bytes end to end over the local pipe;
@@ -218,6 +335,15 @@ fn emit_settings() {
 /// the local thread.
 fn send_input(host_id: &str, session: String, data: Vec<u8>) {
     if data.is_empty() { return; }
+    if host_id == "local"
+        && with_state(|s| s.backend) == state::Backend::Own {
+        ensure_own();
+        let tx = { core().lock().unwrap().own_tx.clone() };
+        if let Some(tx) = tx {
+            let _ = tx.send(own_client::OwnCmd::Input(session, data));
+        }
+        return;
+    }
     ensure_local();
     let tx = { core().lock().unwrap().local_tx.clone() };
     if let Some(tx) = tx {
@@ -255,6 +381,9 @@ pub extern "C" fn rq_init(
     // new is emitted, so connected/overview land first.
     for event in queued { emit(event); }
     ensure_local();
+    if with_state(|s| s.backend) == state::Backend::Own {
+        ensure_own();
+    }
     // State load failure (#1): original file preserved, saves
     // blocked this run; surface it once the callback exists.
     if let Some(message) = with_state(|s| s.load_error.clone()) {
@@ -265,7 +394,9 @@ pub extern "C" fn rq_init(
     // Node directory comes from the local thread
     // (remote_status + remote_computers) once the pipe
     // connects, and on refreshNodes / remote/status pushes.
-    send_local(json!({"cmd":"refreshNodes","host":""}));
+    // Own backend: refreshNodes also fetches the own 本机
+    // overview (route_command Both).
+    send_routed(json!({"cmd":"refreshNodes","host":""}));
 }
 
 /// Command entry point. `json` is {"cmd": "...", ...}:
@@ -286,6 +417,7 @@ pub extern "C" fn rq_init(
 /// unarchiveSession{host,session} (local only) |
 /// deleteArchivedSession{host,session} (local only) |
 /// markViewed{host,session} | setLocalEnabled{enabled} |
+/// setBackend{backend:"official"|"own"} |
 /// setLocalPalette{palette}
 /// Host "local" is the 本机 node; any other host is a delegate
 /// computer id from the nodes event. Legacy companion commands
@@ -317,7 +449,25 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             if let Some(tx) = tx {
                 let _ = tx.send(local::LocalCmd::SetEnabled(enabled));
             }
+            // Own backend: the own client gates on the same
+            // toggle (and owns the disconnected announcement).
+            sync_backend_gate();
             emit_settings();
+        }
+        "setBackend" => {
+            // 本机 backend switch (Settings -> 账户):
+            // "official" (default) | "own". Persisted in
+            // core state (authoritative at startup) and
+            // mirrored to QSettings by Qt. Neither daemon
+            // is stopped; sessions on both keep running.
+            let backend = state::Backend::parse(
+                cmd["backend"].as_str().unwrap_or("official"));
+            with_state(|s| { s.backend = backend; s.save(); });
+            sync_backend_gate();
+            emit_settings();
+            // Fresh overview from the newly serving backend
+            // (+ delegate directory, unchanged).
+            send_routed(json!({"cmd":"refreshNodes","host":""}));
         }
         "enroll" | "setDelegateEnabled" | "setDirectEnabled"
         | "setManualEndpoint" => {
@@ -330,7 +480,7 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
                         "message":"RunnerQt 已委托本机 Runner 连接远程节点，账户与连接方式请在官方 Runner 中管理"}));
             emit_settings(); // UI reverts any stale toggle
         }
-        _ => send_local(cmd.clone()),
+        _ => send_routed(cmd.clone()),
     }
 }
 
@@ -394,6 +544,53 @@ mod remote_message_tests {
                                "cols":90,"rows":28}));
         assert!(remote_message(&json!({"cmd":"openSession"})).is_none());
         assert!(remote_message(&json!({"cmd":"unpair"})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use state::Backend;
+
+    #[test]
+    fn official_backend_routes_everything_official() {
+        for cmd in [
+            json!({"cmd":"createChat","host":"local"}),
+            json!({"cmd":"refreshNodes","host":""}),
+            json!({"cmd":"openSession","host":"local","session":"s"}),
+        ] {
+            assert_eq!(route_command(Backend::Official, &cmd),
+                       Route::Official);
+        }
+    }
+
+    #[test]
+    fn own_backend_routes_local_own_remote_delegate() {
+        let route = |cmd: Value| route_command(Backend::Own, &cmd);
+        assert_eq!(route(json!({"cmd":"createChat","host":"local"})),
+                   Route::Own);
+        assert_eq!(route(json!({"cmd":"createShell","host":"local"})),
+                   Route::Own);
+        assert_eq!(route(json!({"cmd":"openSession","host":"local",
+                                "session":"own-1"})),
+                   Route::Own);
+        assert_eq!(route(json!({"cmd":"stopSession","host":"local",
+                                "session":"own-1"})),
+                   Route::Own);
+        // Absent host is the local default.
+        assert_eq!(route(json!({"cmd":"createChat"})), Route::Own);
+        // Remote hosts still delegate via official pipe.
+        assert_eq!(route(json!({"cmd":"createChat","host":"fp123"})),
+                   Route::Official);
+        assert_eq!(route(json!({"cmd":"connect","host":"fp123"})),
+                   Route::Official);
+        // Palette always writes the official daemon;
+        // refreshNodes fetches both directory and overview.
+        assert_eq!(route(json!({"cmd":"setLocalPalette",
+                                "host":"local","palette":{}})),
+                   Route::Official);
+        assert_eq!(route(json!({"cmd":"refreshNodes","host":""})),
+                   Route::Both);
     }
 }
 

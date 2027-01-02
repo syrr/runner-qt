@@ -1563,7 +1563,16 @@ mod tests {
             .unwrap();
         let result = Frame::read(&mut client).unwrap().decode_json().unwrap();
         assert_eq!(result["tag"], "shutdown");
-        assert!(runtime.stop_flag().load(Ordering::Relaxed));
+        // By design the result is queued before the stop
+        // flag is set (handle_command), so poll briefly
+        // instead of asserting the flag is already up.
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(2);
+        while !runtime.stop_flag().load(Ordering::Relaxed) {
+            assert!(std::time::Instant::now() < deadline,
+                    "stop flag never set after shutdown result");
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         // Client hangs up; the handler thread ends and
         // the client is unregistered.

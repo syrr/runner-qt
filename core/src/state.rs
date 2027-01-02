@@ -12,6 +12,58 @@ use std::path::PathBuf;
 
 fn default_true() -> bool { true }
 
+/// Which daemon serves the 本机 node (own-daemon P3).
+/// `Official` (default) is the pre-existing behaviour byte
+/// for byte: local sessions + delegate remote both ride the
+/// official runnerd pipe. `Own` routes host "local" to
+/// runner-qt's own `--daemon` over its pipe (own_client.rs);
+/// remote nodes still delegate through the official runnerd
+/// until the companion host/client driver lands, so switching
+/// never silently drops remote access. Persisted here (core
+/// state.json, authoritative at startup before Qt can push
+/// anything) and mirrored to QSettings `backend/mode` by Qt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    #[default]
+    Official,
+    Own,
+}
+
+impl Backend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Backend::Official => "official",
+            Backend::Own => "own",
+        }
+    }
+    /// Unknown/absent values degrade to Official: a typo in a
+    /// hand-edited state file must not brick the 本机 node or
+    /// block saves (cf. the #1 corrupt-state guard).
+    pub fn parse(s: &str) -> Backend {
+        match s {
+            "own" => Backend::Own,
+            _ => Backend::Official,
+        }
+    }
+}
+
+impl Serialize for Backend {
+    fn serialize<S: serde::Serializer>(
+        &self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Backend {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D) -> Result<Self, D::Error> {
+        // Tolerant: any non-string / unknown value is
+        // Official rather than a whole-file parse failure.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Backend::parse(value.as_str().unwrap_or("")))
+    }
+}
+
 const LEGACY_COMPANION_KEYS: &[&str] = &[
     "identity_private_key", "host_id", "credential",
     "account_username", "account_display_name", "pairings",
@@ -26,6 +78,9 @@ pub struct State {
     /// same local pipe, remote nodes are the official Runner's.
     #[serde(default = "default_true")]
     pub local_enabled: bool,
+    /// 本机 backend (Settings -> 账户, default official).
+    #[serde(default)]
+    pub backend: Backend,
     /// Set when the on-disk file existed but could not be read
     /// or parsed (#1): the original file must never be
     /// overwritten by a later save, so persistence is blocked
@@ -40,6 +95,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             local_enabled: true,
+            backend: Backend::Official,
             save_blocked: false,
             load_error: None,
         }
@@ -274,6 +330,36 @@ mod tests {
             assert!(!text.contains(gone), "{gone} survived: {text}");
         }
         assert!(text.contains("\"local_enabled\": false"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_defaults_official_and_roundtrips() {
+        let dir = temp_dir("backend");
+        let path = dir.join("state.json");
+        // Missing file / missing key: official (existing
+        // behaviour unchanged for every current install).
+        assert_eq!(State::load_from(&path).backend,
+                   Backend::Official);
+        std::fs::write(&path, br#"{"local_enabled":true}"#)
+            .unwrap();
+        assert_eq!(State::load_from(&path).backend,
+                   Backend::Official);
+        let mut state = State::load_from(&path);
+        state.backend = Backend::Own;
+        state.save_to(&path).unwrap();
+        assert_eq!(State::load_from(&path).backend, Backend::Own);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"backend\": \"own\""), "{text}");
+        // Unknown / wrong-typed values degrade to official,
+        // never a corrupt-state save block.
+        for bad in [r#"{"backend":"bogus"}"#,
+                    r#"{"backend":7}"#, r#"{"backend":null}"#] {
+            std::fs::write(&path, bad).unwrap();
+            let state = State::load_from(&path);
+            assert_eq!(state.backend, Backend::Official, "{bad}");
+            assert!(!state.save_blocked, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

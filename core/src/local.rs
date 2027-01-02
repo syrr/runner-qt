@@ -249,6 +249,14 @@ pub enum LocalCmd {
     /// written as daemon INPUT frames, no JSON/base64 between.
     Input(String, String, Vec<u8>),
     SetEnabled(bool),
+    /// Own-daemon backend gate (P3): while suppressed this
+    /// thread serves delegate remote only -- no 本机
+    /// overview/hostState/local commands, which the own
+    /// client (own_client.rs) owns. Delegate self-pruning
+    /// still keys off local_enabled: 本机 is shown (via the
+    /// own daemon), so self must not also follow as a
+    /// delegate duplicate.
+    SetSuppressed(bool),
     /// One daemon frame from the reader thread, tagged with the
     /// connection generation so frames from a dead connection
     /// never leak into the next one. Sharing the command channel
@@ -1023,6 +1031,9 @@ struct Session {
     /// 本机 node served/shown. Delegate remote access is
     /// always on and does not depend on this.
     local_enabled: bool,
+    /// Own backend active: 本机 is served by own_client,
+    /// not this pipe (see LocalCmd::SetSuppressed).
+    local_suppressed: bool,
     /// Delegate computers we remote_follow (connected hosts).
     followed: HashSet<String>,
     delegate_status: Option<Value>,
@@ -1061,12 +1072,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(writer: Arc<Mutex<Stream>>, local_enabled: bool) -> Self {
+    fn new(writer: Arc<Mutex<Stream>>, local_enabled: bool,
+           local_suppressed: bool) -> Self {
         Self {
             writer,
             next_id: 0,
             pending: HashMap::new(),
             local_enabled,
+            local_suppressed,
             followed: HashSet::new(),
             delegate_status: None,
             delegate_computers: None,
@@ -1091,6 +1104,12 @@ impl Session {
             last_overview: Instant::now() - Duration::from_secs(10),
             app_version: String::new(),
         }
+    }
+
+    /// This pipe serves 本机 right now (enabled and not
+    /// handed to the own daemon).
+    fn local_active(&self) -> bool {
+        self.local_enabled && !self.local_suppressed
     }
 
     fn send(&self, frame: &Frame) -> io::Result<()> {
@@ -1244,7 +1263,7 @@ impl Session {
         // 本机 toggled off: no local overview, hence no local
         // notifications either. Delegate remote overviews are
         // separate (remote_overview / remote/overview pushes).
-        if !self.local_enabled { return; }
+        if !self.local_active() { return; }
         if !self.overview_gate.request() {
             return; // coalesced into one pending round (#7)
         }
@@ -1651,7 +1670,7 @@ impl Session {
                 match tag.as_str() {
                     "appVersion" => {
                         self.app_version = value.as_str().unwrap_or("").to_string();
-                        if self.local_enabled {
+                        if self.local_active() {
                             emit_host_state("connected",
                                 &format!("本地进程 · Runner {}", self.app_version));
                         }
@@ -2197,6 +2216,13 @@ impl Session {
             self.handle_delegate_cmd(cmd);
             return;
         }
+        if self.local_suppressed
+            && cmd["cmd"].as_str() != Some("setLocalPalette") {
+            // Own backend owns 本机; a command routed here
+            // is a switch race. Palette sync still writes
+            // the official daemon (switch-back consistency).
+            return;
+        }
         if !self.local_enabled
             && !matches!(cmd["cmd"].as_str().unwrap_or(""),
                          "closeSession" | "setLocalPalette") {
@@ -2339,6 +2365,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                  cmd_tx: &std::sync::mpsc::Sender<LocalCmd>,
                  generation: u64,
                  enabled: &mut bool,
+                 suppressed: &mut bool,
                  pending_attaches: &mut Vec<Value>,
                  pending_palette: &mut Option<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
@@ -2396,8 +2423,15 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         }
     };
     if first.kind == MISMATCH {
-        emit_host_state("error",
-            "本地 Runner 版本不兼容（协议不匹配），请更新官方 Runner");
+        if *suppressed {
+            // 本机 hostState belongs to the own client; the
+            // mismatch still breaks delegate remote access.
+            emit_error_host("", "nodes",
+                "本地 Runner 版本不兼容（协议不匹配），远程节点不可用，请更新官方 Runner");
+        } else {
+            emit_host_state("error",
+                "本地 Runner 版本不兼容（协议不匹配），请更新官方 Runner");
+        }
         return Err(io::Error::new(io::ErrorKind::InvalidData, "protocol mismatch"));
     }
     if first.kind != WELCOME {
@@ -2405,15 +2439,17 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     }
     let welcome = first.decode_json().unwrap_or(json!({}));
     let pid = welcome["pid"].as_u64().unwrap_or(0);
-    crate::emit(json!({"event":"welcome","host":LOCAL_HOST,"route":"local",
-                       "endpoint":endpoint(),"pid":pid}));
-    if *enabled {
-        emit_host_state("connected", "本地进程");
-    } else {
-        emit_host_state("disconnected", "本机节点已关闭");
+    if !*suppressed {
+        crate::emit(json!({"event":"welcome","host":LOCAL_HOST,"route":"local",
+                           "endpoint":endpoint(),"pid":pid}));
+        if *enabled {
+            emit_host_state("connected", "本地进程");
+        } else {
+            emit_host_state("disconnected", "本机节点已关闭");
+        }
     }
 
-    let mut session = Session::new(writer, *enabled);
+    let mut session = Session::new(writer, *enabled, *suppressed);
     let _ = session.request("app_version", json!({}), "appVersion");
     session.request_overview(); // gated on local_enabled
     session.request_delegate_nodes();
@@ -2433,7 +2469,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     let mut coalescer = crate::InputCoalescer::new();
     for cmd in queued {
         handle_local_cmd(&mut session, cmd, enabled,
-                         &mut coalescer);
+                         suppressed, &mut coalescer);
     }
     if let Some((s, d)) = coalescer.flush() {
         session.send_input(&s, &d);
@@ -2471,7 +2507,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                 LocalCmd::Frame(_, _) => {} // stale generation
                 cmd => {
                     handle_local_cmd(&mut session, cmd, enabled,
-                                     &mut coalescer);
+                                     suppressed, &mut coalescer);
                 }
             }
             next = cmd_rx.try_recv().ok();
@@ -2493,12 +2529,13 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
 /// rides it regardless.
 fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
                     enabled: &mut bool,
+                    suppressed: &mut bool,
                     coalescer: &mut crate::InputCoalescer) {
     match cmd {
         LocalCmd::Input(host, sess, data) => {
             // 本机 off: drop local input instead of erroring
             // per keystroke; remote input is unaffected.
-            if host == LOCAL_HOST && !session.local_enabled {
+            if host == LOCAL_HOST && !session.local_active() {
                 return;
             }
             let key = attach_key(&host, &sess);
@@ -2519,8 +2556,12 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
             *enabled = on;
             session.local_enabled = on;
             if on {
-                emit_host_state("connected", "本地进程");
-                session.request_overview();
+                // Suppressed: own client owns the 本机
+                // announcement; nothing to emit here.
+                if session.local_active() {
+                    emit_host_state("connected", "本地进程");
+                    session.request_overview();
+                }
             } else {
                 // Detach local panes so output stops; the
                 // overview gate stops local notifications.
@@ -2530,7 +2571,29 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
                 for sess in local {
                     session.detach(LOCAL_HOST, &sess);
                 }
-                emit_host_state("disconnected", "本机节点已关闭");
+                if !session.local_suppressed {
+                    emit_host_state("disconnected", "本机节点已关闭");
+                }
+            }
+        }
+        LocalCmd::SetSuppressed(on) => {
+            if let Some((s, d)) = coalescer.flush() {
+                session.send_input(&s, &d);
+            }
+            *suppressed = on;
+            session.local_suppressed = on;
+            if on {
+                // Hand 本机 to the own daemon: stop official
+                // local output; own client announces state.
+                let local: Vec<String> = session.attaches.values()
+                    .filter(|a| a.host == LOCAL_HOST)
+                    .map(|a| a.session.clone()).collect();
+                for sess in local {
+                    session.detach(LOCAL_HOST, &sess);
+                }
+            } else if session.local_active() {
+                emit_host_state("connected", "本地进程");
+                session.request_overview();
             }
         }
         LocalCmd::Frame(_, _) => {} // handled by caller
@@ -2544,7 +2607,8 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
 /// reconnect and Qt re-attaches open panes.
 pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                     cmd_tx: std::sync::mpsc::Sender<LocalCmd>,
-                    mut enabled: bool) {
+                    mut enabled: bool,
+                    mut suppressed: bool) {
     let mut announced_down = false;
     let mut generation: u64 = 0;
     // openSession commands received while disconnected, replayed
@@ -2560,20 +2624,25 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                 generation += 1;
                 match run_connected(stream, &cmd_rx, &cmd_tx,
                                     generation, &mut enabled,
+                                    &mut suppressed,
                                     &mut pending_attaches,
                                     &mut pending_palette) {
                     Ok(()) => {}
                     Err(_) => {
-                        emit_host_state("disconnected",
-                            "本地 Runner 已断开，正在重连…");
+                        if !suppressed {
+                            emit_host_state("disconnected",
+                                "本地 Runner 已断开，正在重连…");
+                        }
                     }
                 }
             }
             Err(_) => {
                 if !announced_down {
                     announced_down = true;
-                    emit_host_state("disconnected",
-                        "本地 Runner 未运行，请打开官方 Runner");
+                    if !suppressed {
+                        emit_host_state("disconnected",
+                            "本地 Runner 未运行，请打开官方 Runner");
+                    }
                 }
             }
         }
@@ -2587,7 +2656,19 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                     announced_down = false;
                     break;
                 }
+                Ok(LocalCmd::SetSuppressed(on)) => {
+                    suppressed = on;
+                    announced_down = false;
+                    break;
+                }
                 Ok(LocalCmd::Cmd(cmd)) => {
+                    if suppressed
+                        && cmd["host"].as_str()
+                            .unwrap_or(LOCAL_HOST) == LOCAL_HOST
+                        && cmd["cmd"].as_str()
+                            != Some("setLocalPalette") {
+                        continue;
+                    }
                     let host = cmd["host"].as_str()
                         .unwrap_or(LOCAL_HOST).to_string();
                     let session = cmd["session"].as_str()
@@ -2621,8 +2702,10 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                     }
                 }
                 Ok(LocalCmd::Input(host, _, _)) => {
-                    emit_error_host(&host, "",
-                        "本地 Runner 未运行，请打开官方 Runner");
+                    if !(suppressed && host == LOCAL_HOST) {
+                        emit_error_host(&host, "",
+                            "本地 Runner 未运行，请打开官方 Runner");
+                    }
                 }
                 Ok(LocalCmd::Frame(_, _)) => {} // stale reader
                 Err(_) => break,
@@ -2891,7 +2974,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut session = Session::new(
-            Arc::new(Mutex::new(mine)), true);
+            Arc::new(Mutex::new(mine)), true, false);
         let read_req = |peer: &mut UnixStream| {
             let frame = Frame::read(peer).unwrap();
             assert_eq!(frame.kind, REQUEST);
@@ -2963,7 +3046,7 @@ mod tests {
     fn delegate_follow_failure_allows_retry() {
         use std::os::unix::net::UnixStream;
         let (mut peer, mine) = UnixStream::pair().unwrap();
-        let mut session = Session::new(Arc::new(Mutex::new(mine)), true);
+        let mut session = Session::new(Arc::new(Mutex::new(mine)), true, false);
         session.delegate_connect("host");
         let follow = Frame::read(&mut peer).unwrap().decode_json().unwrap();
         assert!(follow["request"].get("remote_follow").is_some());
@@ -2991,7 +3074,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let mut session = Session::new(
-            Arc::new(Mutex::new(mine)), false);
+            Arc::new(Mutex::new(mine)), false, false);
         session.request_overview();
         session.handle_cmd(&json!({"cmd":"createChat",
             "host":"local","cols":80,"rows":24}));
@@ -3446,6 +3529,42 @@ mod tests {
         assert!(sent_at.elapsed() < Duration::from_millis(200),
                 "local input took {:?} (250 ms poll is back?)",
                 sent_at.elapsed());
+    }
+
+    /// Own backend: 本机 commands/overview never reach the
+    /// official pipe (own_client owns them), delegate
+    /// remote still does, palette sync still writes.
+    #[cfg(unix)]
+    #[test]
+    fn local_suppressed_gates_local_not_delegate() {
+        use std::os::unix::net::UnixStream;
+        let (mut peer, mine) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut session = Session::new(
+            Arc::new(Mutex::new(mine)), true, true);
+        assert!(!session.local_active());
+        session.request_overview();
+        session.handle_cmd(&json!({"cmd":"createChat",
+            "host":"local","cols":80,"rows":24}));
+        session.handle_cmd(&json!({"cmd":"openSession",
+            "host":"local","session":"own-1",
+            "cols":80,"rows":24}));
+        assert!(Frame::read(&mut peer).is_err(),
+                "own backend must not send local requests");
+        session.handle_cmd(&json!({"cmd":"setLocalPalette",
+            "host":"local","palette":{"background":"#000000"}}));
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let frame = Frame::read(&mut peer).unwrap();
+        assert!(frame.decode_json().unwrap()["request"]
+            .get("terminal_palette").is_some(),
+                "palette sync still writes official daemon");
+        session.handle_cmd(&json!({"cmd":"connect",
+            "host":"cccc dddd","name":"srv"}));
+        let frame = Frame::read(&mut peer).unwrap();
+        assert!(frame.decode_json().unwrap()["request"]
+            .get("remote_follow").is_some());
     }
 
 }

@@ -32,13 +32,20 @@ void MainWindow::refreshDirectTable() {
             setCol(1, "本机");
             setCol(2, !localEnabled_ ? "已关闭"
                       : hostStates_.value("local") == "connected"
-                          ? "本地进程" : "未运行");
+                          ? QString::fromStdString(
+                                settings_logic::localBackendText(
+                                    backend_.toStdString()))
+                          : "未运行");
             continue;
         }
         if (host == selfId_) {
             setCol(1, localEnabled_ ? "本机（同一节点）"
                                     : "本机（远程）");
-            setCol(2, localEnabled_ ? "本地进程" : "委托");
+            setCol(2, localEnabled_
+                          ? QString::fromStdString(
+                                settings_logic::localBackendText(
+                                    backend_.toStdString()))
+                          : "委托");
             continue;
         }
         bool online = hostOnline_.value(host);
@@ -495,6 +502,75 @@ void MainWindow::openSettings(int page) {
         refreshSessionUi();
     });
     dLayout->addWidget(localCheck);
+    // 本机 backend switch (own-daemon P3): official
+    // delegate (default, unchanged) vs runner-qt's own
+    // --daemon for host "local". Remote nodes delegate
+    // through the official Runner either way until the
+    // companion driver lands. Persisted in core state +
+    // QSettings backend/mode; neither daemon is stopped
+    // by switching, sessions on both keep running.
+    {
+        auto *heading = sectionHeading("本机后端", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *backendCombo = new QComboBox(directPage);
+        backendCombo->setFixedWidth(settings_logic::kInputWidth);
+        backendCombo->addItems(
+            {"官方 Runner（委托，默认）", "自有 daemon（runner-qt --daemon）"});
+        backendCombo->setCurrentIndex(settings_logic::backendIndex(
+            backend_.toStdString()));
+        connect(backendCombo, &QComboBox::currentIndexChanged,
+                this, [this](int index) {
+            backend_ = QString::fromStdString(
+                settings_logic::backendName(index));
+            saveSettingChecked("backend/mode", backend_);
+            sendCommand({{"cmd", "setBackend"},
+                         {"backend", backend_}});
+            if (rebuildDirectTable_) rebuildDirectTable_();
+            refreshSessionUi();
+            showToast(backend_ == "own"
+                ? "本机已切换到自有 daemon（远程仍委托官方 Runner）"
+                : "本机已切换到官方 Runner");
+        });
+        dLayout->addWidget(backendCombo);
+        auto *note = new QLabel(
+            "自有 daemon 随切换自动启动（同一 exe 的 --daemon），"
+            "GUI 退出或切回官方后会话仍保留，切换后本机会话列表以新后端为准、切回可见原会话；远程节点在 companion "
+            "驱动完成前仍经官方 Runner 委托。停止自有 daemon 会结束"
+            "其全部会话；当前后端为自有 daemon 时停止后会自动重启"
+            "（可用于更新 daemon 版本）。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+        auto *row = new QHBoxLayout;
+        auto *stopBtn = new QPushButton("停止自有 daemon", directPage);
+        connect(stopBtn, &QPushButton::clicked, this, [this] {
+            auto answer = QMessageBox::question(
+                this, "停止自有 daemon",
+                "停止会结束自有 daemon 的全部会话。\n\n确定停止？",
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+            if (answer != QMessageBox::Yes) return;
+            // rq_daemon_stop blocks on the pipe; keep the
+            // UI thread out of it.
+            std::thread([this, self = QPointer<MainWindow>(this)] {
+                int rc = rq_daemon_stop();
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, rc, self] {
+                        if (!self) return;
+                        showToast(rc == 0
+                            ? "自有 daemon 已停止"
+                            : "自有 daemon 未运行或停止失败");
+                    },
+                    Qt::QueuedConnection);
+            }).detach();
+        });
+        row->addWidget(stopBtn);
+        row->addStretch();
+        dLayout->addLayout(row);
+    }
     // runnerd management (boss 2026-12-31): process/IPC
     // status, start (exe-dir copy / official copy / upstream
     // download), takeover restart.
