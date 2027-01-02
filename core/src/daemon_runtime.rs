@@ -497,6 +497,32 @@ pub trait RemoteBackend: Send + Sync {
 pub type RemoteController =
     Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 
+/// Enrollment command hook (own_host): the daemon owns
+/// the identity store, so `enrollment*` commands from a
+/// pipe (GUI) client dispatch here instead of the
+/// registry. The handler broadcasts `enrollment` events
+/// itself (state changes are async: device-code polling,
+/// account confirmation); `Err` is a synchronous refusal
+/// surfaced as an `error` event. Companion-host
+/// (external) peers are refused before dispatch: a paired
+/// device must never enroll/sign out this machine.
+pub type EnrollmentController =
+    Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
+
+/// The enrollment command names, shared by dispatch here
+/// and routing in lib.rs / own_client.rs.
+pub fn is_enrollment_cmd(name: &str) -> bool {
+    matches!(
+        name,
+        "enrollmentStatus"
+            | "enrollmentStart"
+            | "enrollmentCancel"
+            | "enrollmentConfirm"
+            | "enrollmentPause"
+            | "enrollmentSignOut"
+    )
+}
+
 struct ClientHandle {
     name: String,
     tx: SyncSender<Arc<Vec<u8>>>,
@@ -555,6 +581,9 @@ pub struct Runtime {
     /// Start/stop hook for `remote` (own_host); absent in
     /// embedders/tests that never host a companion client.
     remote_controller: Mutex<Option<RemoteController>>,
+    /// Enrollment command hook (own_host); absent in
+    /// embedders/tests that never enroll.
+    enrollment_controller: Mutex<Option<EnrollmentController>>,
 }
 
 impl Runtime {
@@ -608,6 +637,7 @@ impl Runtime {
             sessions_dirty: AtomicBool::new(false),
             remote: Mutex::new(None),
             remote_controller: Mutex::new(None),
+            enrollment_controller: Mutex::new(None),
         }))
     }
 
@@ -762,6 +792,29 @@ impl Runtime {
 
     fn remote_controller(&self) -> Option<RemoteController> {
         self.remote_controller.lock().unwrap().clone()
+    }
+
+    /// Install the hook behind the `enrollment*`
+    /// commands (own_host::maybe_start).
+    pub fn install_enrollment_controller(
+        &self,
+        controller: EnrollmentController,
+    ) {
+        *self.enrollment_controller.lock().unwrap() = Some(controller);
+    }
+
+    fn enrollment_controller(&self) -> Option<EnrollmentController> {
+        self.enrollment_controller.lock().unwrap().clone()
+    }
+
+    /// Refresh the remote directory if the companion
+    /// client is running (enrollment confirm/sign-out
+    /// changes what the directory should show). No-op
+    /// when the client is off; never starts it.
+    pub fn refresh_remote_directory(&self) {
+        if let Some(remote) = self.remote_client() {
+            remote.refresh_directory(true);
+        }
     }
 
     /// The running remote backend, lazily starting it via
@@ -1086,6 +1139,31 @@ impl Runtime {
                 None => self.send_error(
                     origin, "setRemoteBackend", "remoteBackend",
                     "自有 daemon 未启用远程 companion client"),
+            }
+            return false;
+        }
+        // Enrollment (own identity registration): pipe
+        // clients only, handled by own_host which owns
+        // the identity store. Async state arrives as
+        // broadcast `enrollment` events; only a
+        // synchronous refusal errors here.
+        if is_enrollment_cmd(&name) {
+            if external_origin {
+                self.send_error_host(origin, "", &name, "forbidden",
+                                     "远程配对设备不能管理本机注册");
+                return false;
+            }
+            match self.enrollment_controller() {
+                Some(controller) => {
+                    if let Err(message) = controller(cmd) {
+                        self.send_error_host(
+                            origin, "", &name, "enrollment",
+                            &message);
+                    }
+                }
+                None => self.send_error_host(
+                    origin, "", &name, "enrollment",
+                    "自有 daemon 未启用注册管理"),
             }
             return false;
         }
@@ -2640,6 +2718,58 @@ mod tests {
         assert_eq!(event_names(&drain(&rx_peer)), ["overview"]);
         assert!(fake.refreshes.lock().unwrap().is_empty());
         let _ = gui;
+    }
+
+    #[test]
+    fn enrollment_commands_dispatch_and_external_forbidden() {
+        let runtime = test_runtime();
+        let (gui, rx_gui) = runtime.register_client("gui", None).unwrap();
+        let (peer, rx_peer) =
+            runtime.register_external_client("companion-x").unwrap();
+        // No controller installed: synchronous error, host
+        // "" so the GUI enrollment gate lets it through.
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "enrollmentStatus", "host": ""}),
+        );
+        let events = drain(&rx_gui);
+        assert_eq!(event_names(&events), ["error"]);
+        assert_eq!(events[0]["host"], "");
+        assert_eq!(events[0]["code"], "enrollment");
+        // With a controller: GUI commands reach it verbatim
+        // (it broadcasts `enrollment` events itself).
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = calls.clone();
+            runtime.install_enrollment_controller(Arc::new(
+                move |cmd: &Value| {
+                    calls.lock().unwrap().push(
+                        cmd["cmd"].as_str().unwrap_or("").to_string());
+                    Ok(())
+                },
+            ));
+        }
+        for name in ["enrollmentStatus", "enrollmentStart",
+                     "enrollmentCancel", "enrollmentConfirm",
+                     "enrollmentPause", "enrollmentSignOut"] {
+            assert!(is_enrollment_cmd(name));
+            runtime.handle_command(
+                Some(gui), &json!({"cmd": name, "host": ""}));
+        }
+        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert!(drain(&rx_gui).is_empty());
+        // A paired peer can never enroll/sign out this
+        // machine, even with a controller installed.
+        runtime.handle_command(
+            Some(peer),
+            &json!({"cmd": "enrollmentSignOut", "host": ""}),
+        );
+        let events = drain(&rx_peer);
+        assert_eq!(event_names(&events), ["error"]);
+        assert_eq!(events[0]["code"], "forbidden");
+        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert!(!is_enrollment_cmd("enroll"));
+        assert!(!is_enrollment_cmd("createChat"));
     }
 
     #[test]

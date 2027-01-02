@@ -17,13 +17,27 @@
 //! here unconditionally, so a later switch works even
 //! when both were off at daemon start; the store itself
 //! opens lazily on first use).
+//!
+//! Enrollment (P1): the `enrollment*` daemon commands
+//! (Settings -> 账户 -> 自有身份注册） drive the hub
+//! device-code flow here, in the daemon, because it owns
+//! the identity store. Nothing enrolls automatically:
+//! identity creation, StartEnrollment and polling happen
+//! only after an explicit `enrollmentStart`. State
+//! changes broadcast as `enrollment` events carrying the
+//! user code / verification URL / account metadata --
+//! never the device code or the credential, which stay
+//! inside this process (device code) and the identity
+//! store (credential). The approved enrollment persists
+//! paused until the user confirms the account, so the
+//! relay host loop cannot come online pre-confirmation.
 use crate::companion_host::*;
 use crate::daemon_runtime::Runtime;
 use crate::hub::*;
-use crate::identity_store::IdentityStore;
+use crate::identity_store::{EnrollmentView, IdentityStore};
 use crate::own_remote::{start_remote_client, OwnRemoteClient};
 use crate::transport::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +135,112 @@ fn resolve_config(state_enabled: bool, state_direct: &str,
     (enabled, direct)
 }
 
+fn host_info() -> HostInfo {
+    HostInfo {
+        hostname: std::env::var("COMPUTERNAME")
+            .unwrap_or_else(|_| "runner-qt".into()),
+        platform: if cfg!(windows) { "windows".into() }
+                  else { "linux".into() },
+        arch: std::env::consts::ARCH.into(),
+        os_version: String::new(),
+        runner_version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+// ---- enrollment event shaping (pure; no secrets) ----
+//
+// Every event is {"event":"enrollment","host":"",
+// "state":...}. The device code and credential have no
+// field here by construction: shaping inputs are the
+// user code / verification URI (meant for display) and
+// EnrollmentView metadata (never the credential).
+
+fn enrollment_event(state: &str) -> Value {
+    json!({"event": "enrollment", "host": "", "state": state})
+}
+
+fn enrollment_idle_event(fingerprint: Option<&str>,
+                         error: Option<&str>) -> Value {
+    let mut ev = enrollment_event("idle");
+    ev["fingerprint"] = json!(fingerprint);
+    if let Some(error) = error {
+        ev["error"] = json!(error);
+    }
+    ev
+}
+
+fn enrollment_error_event(error: &str) -> Value {
+    let mut ev = enrollment_event("error");
+    ev["error"] = json!(error);
+    ev
+}
+
+fn enrollment_awaiting_event(user_code: &str,
+                             verification_uri: &str,
+                             verification_uri_complete: &str,
+                             expires_at_secs: u64) -> Value {
+    let mut ev = enrollment_event("awaitingApproval");
+    ev["userCode"] = json!(user_code);
+    ev["verificationUri"] = json!(verification_uri);
+    ev["verificationUriComplete"] =
+        json!(verification_uri_complete);
+    ev["expiresAtSecs"] = json!(expires_at_secs);
+    ev
+}
+
+fn enrollment_confirming_event(account: &Account,
+                               host_id: &str,
+                               origin: &Origin) -> Value {
+    let mut ev = enrollment_event("confirmingAccount");
+    // Hub-supplied display strings are redacted before
+    // display, same as before persisting (identity_store).
+    let account = Account {
+        username: account.username.clone(),
+        display_name: redact(&account.display_name),
+    };
+    ev["account"] = account.to_json();
+    ev["hostId"] = json!(host_id);
+    ev["origin"] = json!(origin.as_str());
+    ev
+}
+
+fn enrollment_enrolled_event(view: &EnrollmentView,
+                             error: Option<&str>) -> Value {
+    let mut ev = enrollment_event("enrolled");
+    ev["account"] = view.account.to_json();
+    ev["hostId"] = json!(view.host_id);
+    ev["hostName"] = json!(view.host_name);
+    ev["origin"] = json!(view.origin.as_str());
+    ev["fingerprint"] = json!(view.fingerprint.as_str());
+    ev["activated"] = json!(view.activated);
+    ev["paused"] = json!(view.paused);
+    if let Some(error) = error {
+        ev["error"] = json!(error);
+    }
+    ev
+}
+
+/// One in-flight enrollment attempt (or a sign-out
+/// cleanup). `snapshot` is the last broadcast event,
+/// replayed for `enrollmentStatus` and idempotent
+/// `enrollmentStart` while the attempt runs.
+struct EnrollAttempt {
+    generation: u64,
+    machine: EnrollmentMachine,
+    origin: Origin,
+    cancel: Arc<AtomicBool>,
+    snapshot: Value,
+}
+
+#[derive(Default)]
+struct EnrollState {
+    generation: u64,
+    attempt: Option<EnrollAttempt>,
+    /// Sign-out/reject cleanup in flight (RPC + delete);
+    /// start/status report `signingOut` until it lands.
+    signing_out: Option<u64>,
+}
+
 /// Shared daemon-side companion state: one identity
 /// store for host + remote client, opened lazily so a
 /// daemon with both backends off never touches it.
@@ -134,6 +254,12 @@ struct Shared {
     direct: Option<String>,
     op: Mutex<()>,
     inner: Mutex<SharedInner>,
+    /// Set while enrollment is paused / signing out:
+    /// ends the live relay-host connection (the loop
+    /// also re-checks the persisted paused flag before
+    /// reconnecting). Cleared on confirm/resume/start.
+    relay_stop: Arc<AtomicBool>,
+    enroll: Mutex<EnrollState>,
 }
 
 #[derive(Default)]
@@ -161,7 +287,7 @@ impl Shared {
     /// its own thread. Creates the host identity if none
     /// exists yet, as before; a later remote-client start
     /// then sees it as self_fingerprint.
-    fn ensure_host(&self) -> Result<(), String> {
+    fn ensure_host(self: &Arc<Self>) -> Result<(), String> {
         if self.inner.lock().unwrap().host_started {
             return Ok(());
         }
@@ -176,8 +302,22 @@ impl Shared {
         let runtime = self.runtime.clone();
         let stop = self.stop.clone();
         let direct = self.direct.clone();
+        let relay_stop = self.relay_stop.clone();
+        let shared = self.clone();
         std::thread::spawn(move || {
-            if let Err(e) = run_host(runtime, stop, direct, store) {
+            // First relay welcome marks the enrollment
+            // activated in the store; push the fresh
+            // state so an open Settings page flips from
+            // 未激活 to 已激活 without a manual refresh.
+            let on_activated: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || {
+                    shared.broadcast_enrollment_status();
+                    shared.runtime.refresh_remote_directory();
+                });
+            if let Err(e) = run_host(
+                runtime, stop, relay_stop, direct, store,
+                on_activated)
+            {
                 eprintln!("[runner-qt companion] {e}");
             }
         });
@@ -207,6 +347,751 @@ impl Shared {
                 eprintln!("[runner-qt remote] companion client stopped");
             }
             Ok(())
+        }
+    }
+
+    // ---- enrollment (P1 device-code registration) ----
+
+    fn broadcast_enrollment(&self, event: Value) {
+        self.runtime.broadcast_event(event);
+    }
+
+    /// Current enrollment state as an event: in-flight
+    /// attempt snapshot wins, then sign-out cleanup,
+    /// then the persisted store (enrolled / idle).
+    /// Reading status never creates an identity and
+    /// never contacts the hub.
+    fn enrollment_status_event(&self) -> Value {
+        {
+            let enroll = self.enroll.lock().unwrap();
+            if let Some(attempt) = &enroll.attempt {
+                return attempt.snapshot.clone();
+            }
+            if enroll.signing_out.is_some() {
+                return enrollment_event("signingOut");
+            }
+        }
+        match self.store() {
+            Ok(store) => {
+                let store = store.lock().unwrap();
+                match store.enrollment() {
+                    Some(view) => {
+                        enrollment_enrolled_event(&view, None)
+                    }
+                    None => enrollment_idle_event(
+                        store.host_identity()
+                            .map(|id| id.fingerprint)
+                            .as_ref()
+                            .map(|fp| fp.as_str()),
+                        None),
+                }
+            }
+            Err(e) => enrollment_error_event(&format!(
+                "读取自有身份失败：{}", redact(&e))),
+        }
+    }
+
+    fn broadcast_enrollment_status(&self) {
+        let event = self.enrollment_status_event();
+        self.broadcast_enrollment(event);
+    }
+
+    /// `enrollment*` command entry (daemon_runtime
+    /// dispatch; external peers already refused there).
+    /// All outcomes broadcast as `enrollment` events,
+    /// including failures, so the Settings page is the
+    /// single surface; `Err` only for unknown commands.
+    fn handle_enrollment(
+        self: &Arc<Self>,
+        cmd: &Value,
+    ) -> Result<(), String> {
+        match cmd["cmd"].as_str().unwrap_or("") {
+            "enrollmentStatus" => {
+                self.broadcast_enrollment_status();
+                Ok(())
+            }
+            "enrollmentStart" => {
+                self.start_enrollment(cmd["origin"].as_str());
+                Ok(())
+            }
+            "enrollmentCancel" => {
+                self.cancel_enrollment();
+                Ok(())
+            }
+            "enrollmentConfirm" => {
+                self.confirm_enrollment(
+                    cmd["accept"].as_bool().unwrap_or(false));
+                Ok(())
+            }
+            "enrollmentPause" => {
+                self.pause_enrollment(
+                    cmd["paused"].as_bool().unwrap_or(true));
+                Ok(())
+            }
+            "enrollmentSignOut" => {
+                self.sign_out_enrollment();
+                Ok(())
+            }
+            other => Err(format!("未知注册命令：{other}")),
+        }
+    }
+
+    fn start_enrollment(self: &Arc<Self>, origin_raw: Option<&str>) {
+        let origin = match origin_raw {
+            Some(raw) if !raw.trim().is_empty() => {
+                match Origin::parse(raw.trim()) {
+                    Ok(origin) => origin,
+                    Err(e) => {
+                        self.broadcast_enrollment(
+                            enrollment_error_event(&format!(
+                                "hub 地址无效：{e}")));
+                        return;
+                    }
+                }
+            }
+            _ => Origin::default_hub(),
+        };
+        let (generation, cancel) = {
+            let mut enroll = self.enroll.lock().unwrap();
+            if let Some(attempt) = &enroll.attempt {
+                // Idempotent: re-show the user code.
+                let snapshot = attempt.snapshot.clone();
+                drop(enroll);
+                self.broadcast_enrollment(snapshot);
+                return;
+            }
+            if enroll.signing_out.is_some() {
+                drop(enroll);
+                self.broadcast_enrollment(
+                    enrollment_event("signingOut"));
+                return;
+            }
+            // Already enrolled: report, never re-enroll
+            // over the existing credential.
+            match self.store() {
+                Ok(store) => {
+                    if let Some(view) =
+                        store.lock().unwrap().enrollment()
+                    {
+                        drop(enroll);
+                        self.broadcast_enrollment(
+                            enrollment_enrolled_event(&view, None));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    drop(enroll);
+                    self.broadcast_enrollment(
+                        enrollment_error_event(&format!(
+                            "读取自有身份失败：{}", redact(&e))));
+                    return;
+                }
+            }
+            enroll.generation += 1;
+            let generation = enroll.generation;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut machine = EnrollmentMachine::new(true);
+            let _ = machine.handle(
+                EnrollmentEvent::StartRequested, now_secs());
+            enroll.attempt = Some(EnrollAttempt {
+                generation,
+                machine,
+                origin: origin.clone(),
+                cancel: cancel.clone(),
+                snapshot: enrollment_event("starting"),
+            });
+            (generation, cancel)
+        };
+        self.relay_stop.store(false, Ordering::SeqCst);
+        self.broadcast_enrollment(enrollment_event("starting"));
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            shared.run_enrollment_attempt(
+                generation, origin, cancel);
+        });
+    }
+
+    /// Cancel the in-flight attempt. Awaiting/starting:
+    /// nothing persisted yet, just stop polling (the
+    /// attempt thread discards any late RPC result).
+    /// Confirming: the enrollment already persisted, so
+    /// cancel means reject (sign out + delete).
+    fn cancel_enrollment(self: &Arc<Self>) {
+        enum Action { None, Cancelled, Reject(u64) }
+        let action = {
+            let mut enroll = self.enroll.lock().unwrap();
+            match enroll.attempt.take() {
+                None => Action::None,
+                Some(mut attempt) => {
+                    if matches!(
+                        attempt.machine.state,
+                        EnrollmentState::ConfirmingAccount { .. })
+                    {
+                        let _ = attempt.machine.handle(
+                            EnrollmentEvent::AccountRejected,
+                            now_secs());
+                        enroll.signing_out =
+                            Some(attempt.generation);
+                        Action::Reject(attempt.generation)
+                    } else {
+                        attempt.cancel
+                            .store(true, Ordering::SeqCst);
+                        Action::Cancelled
+                    }
+                }
+            }
+        };
+        match action {
+            Action::None => self.broadcast_enrollment_status(),
+            Action::Cancelled => {
+                self.broadcast_enrollment_status()
+            }
+            Action::Reject(generation) => {
+                self.spawn_sign_out_cleanup(generation)
+            }
+        }
+    }
+
+    fn confirm_enrollment(self: &Arc<Self>, accept: bool) {
+        if !accept {
+            // Reject only applies to the confirming
+            // state; cancel_enrollment handles exactly
+            // that (and is a no-op status otherwise --
+            // but a stray reject must not cancel an
+            // awaiting attempt the user still wants).
+            let confirming = {
+                let enroll = self.enroll.lock().unwrap();
+                matches!(
+                    enroll.attempt.as_ref().map(|a| &a.machine.state),
+                    Some(EnrollmentState::ConfirmingAccount { .. }))
+            };
+            if confirming {
+                self.cancel_enrollment();
+            } else {
+                self.broadcast_enrollment_status();
+            }
+            return;
+        }
+        let confirmed = {
+            let mut enroll = self.enroll.lock().unwrap();
+            let is_confirming = matches!(
+                enroll.attempt.as_ref().map(|a| &a.machine.state),
+                Some(EnrollmentState::ConfirmingAccount { .. }));
+            if is_confirming {
+                let mut attempt = enroll.attempt.take().unwrap();
+                let _ = attempt.machine.handle(
+                    EnrollmentEvent::AccountConfirmed, now_secs());
+                true
+            } else {
+                false
+            }
+        };
+        if !confirmed {
+            self.broadcast_enrollment_status();
+            return;
+        }
+        // Unpause: the relay host loop (if companion
+        // host is running) picks the enrollment up and
+        // the first welcome marks it activated.
+        let mut error = None;
+        match self.store() {
+            Ok(store) => {
+                if let Err(e) = store.lock().unwrap()
+                    .set_enrollment_paused(false)
+                {
+                    error = Some(format!(
+                        "确认账号后恢复 relay 失败：{e}"));
+                }
+            }
+            Err(e) => {
+                error = Some(format!(
+                    "确认账号后读取自有身份失败：{}", redact(&e)));
+            }
+        }
+        self.relay_stop.store(false, Ordering::SeqCst);
+        match error {
+            Some(message) => {
+                let event = self.enrollment_status_event();
+                let mut event = event;
+                event["error"] = json!(message);
+                self.broadcast_enrollment(event);
+            }
+            None => self.broadcast_enrollment_status(),
+        }
+        self.runtime.refresh_remote_directory();
+    }
+
+    fn pause_enrollment(&self, paused: bool) {
+        {
+            let enroll = self.enroll.lock().unwrap();
+            if let Some(attempt) = &enroll.attempt {
+                // Pausing/unpausing mid-attempt would
+                // bypass account confirmation.
+                let mut snapshot = attempt.snapshot.clone();
+                snapshot["error"] = json!(
+                    "注册进行中，不能暂停/恢复 relay");
+                drop(enroll);
+                self.broadcast_enrollment(snapshot);
+                return;
+            }
+            if enroll.signing_out.is_some() {
+                drop(enroll);
+                self.broadcast_enrollment(
+                    enrollment_event("signingOut"));
+                return;
+            }
+        }
+        match self.store() {
+            Ok(store) => {
+                let mut store = store.lock().unwrap();
+                match store.enrollment() {
+                    Some(_) => {
+                        match store.set_enrollment_paused(paused) {
+                            Ok(()) => {
+                                self.relay_stop.store(
+                                    paused, Ordering::SeqCst);
+                                let view =
+                                    store.enrollment().unwrap();
+                                drop(store);
+                                self.broadcast_enrollment(
+                                    enrollment_enrolled_event(
+                                        &view, None));
+                            }
+                            Err(e) => {
+                                drop(store);
+                                self.broadcast_enrollment(
+                                    enrollment_error_event(
+                                        &format!(
+                                            "暂停/恢复 relay 失败：{e}")));
+                            }
+                        }
+                    }
+                    None => {
+                        drop(store);
+                        self.broadcast_enrollment(
+                            enrollment_idle_event(
+                                None, Some("尚未注册")));
+                    }
+                }
+            }
+            Err(e) => self.broadcast_enrollment(
+                enrollment_error_event(&format!(
+                    "读取自有身份失败：{}", redact(&e)))),
+        }
+    }
+
+    fn sign_out_enrollment(self: &Arc<Self>) {
+        enum Action { Status, Cancelled, Cleanup(u64) }
+        let action = {
+            let mut enroll = self.enroll.lock().unwrap();
+            if enroll.signing_out.is_some() {
+                Action::Status
+            } else if let Some(mut attempt) =
+                enroll.attempt.take()
+            {
+                if matches!(
+                    attempt.machine.state,
+                    EnrollmentState::ConfirmingAccount { .. })
+                {
+                    let _ = attempt.machine.handle(
+                        EnrollmentEvent::LogoutRequested,
+                        now_secs());
+                    enroll.signing_out = Some(attempt.generation);
+                    Action::Cleanup(attempt.generation)
+                } else {
+                    // Nothing persisted yet.
+                    attempt.cancel.store(true, Ordering::SeqCst);
+                    Action::Cancelled
+                }
+            } else {
+                match self.store() {
+                    Ok(store)
+                        if store.lock().unwrap()
+                            .enrollment().is_some() =>
+                    {
+                        enroll.generation += 1;
+                        let generation = enroll.generation;
+                        enroll.signing_out = Some(generation);
+                        Action::Cleanup(generation)
+                    }
+                    _ => Action::Status,
+                }
+            }
+        };
+        match action {
+            Action::Status | Action::Cancelled => {
+                self.broadcast_enrollment_status()
+            }
+            Action::Cleanup(generation) => {
+                self.spawn_sign_out_cleanup(generation)
+            }
+        }
+    }
+
+    fn spawn_sign_out_cleanup(self: &Arc<Self>, generation: u64) {
+        self.relay_stop.store(true, Ordering::SeqCst);
+        self.broadcast_enrollment(enrollment_event("signingOut"));
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            shared.run_sign_out_cleanup(generation);
+        });
+    }
+
+    /// SignOutHost RPC (best effort) + local delete.
+    /// Local identity/trust/client keys survive, so a
+    /// later re-enrollment keeps the fingerprint.
+    fn run_sign_out_cleanup(&self, generation: u64) {
+        let mut note: Option<String> = None;
+        match self.store() {
+            Ok(store) => {
+                let (enrollment, credential) = {
+                    let store = store.lock().unwrap();
+                    let enrollment = store.enrollment();
+                    let credential = enrollment.as_ref()
+                        .and_then(|view| {
+                            store.credential_for_origin(
+                                &view.origin)
+                        });
+                    (enrollment, credential)
+                };
+                if let (Some(view), Some(credential)) =
+                    (&enrollment, &credential)
+                {
+                    let req = sign_out_host_request(
+                        &view.origin,
+                        CredentialRef::new(view.origin.as_str()));
+                    let cfg = TransportConfig::default();
+                    if let Err(e) = execute_rpc(
+                        &cfg, &req, Some(credential.as_str()))
+                    {
+                        note = Some(format!(
+                            "本地注册已删除，但 hub 注销失败，\
+                             可能仍在账号列表中，需在网页移除（{}）",
+                            redact(&e.to_string())));
+                    }
+                }
+                if let Err(e) =
+                    store.lock().unwrap().delete_enrollment()
+                {
+                    note = Some(format!(
+                        "删除本地注册失败：{e}"));
+                }
+            }
+            Err(e) => {
+                note = Some(format!(
+                    "读取自有身份失败：{}", redact(&e)));
+            }
+        }
+        {
+            let mut enroll = self.enroll.lock().unwrap();
+            if enroll.signing_out == Some(generation) {
+                enroll.signing_out = None;
+            }
+        }
+        let mut event = self.enrollment_status_event();
+        if let Some(note) = note {
+            event["error"] = json!(note);
+        }
+        self.broadcast_enrollment(event);
+        self.runtime.refresh_remote_directory();
+    }
+
+    /// Terminal failure of an attempt: clear it (only
+    /// if still current) and broadcast idle + error.
+    /// No automatic retry: starting again is the user's
+    /// explicit action.
+    fn finish_enrollment_error(&self, generation: u64,
+                               message: &str) {
+        {
+            let mut enroll = self.enroll.lock().unwrap();
+            match &enroll.attempt {
+                Some(attempt)
+                    if attempt.generation == generation =>
+                {
+                    enroll.attempt = None;
+                }
+                _ => return, // cancelled/superseded
+            }
+        }
+        let mut event = self.enrollment_status_event();
+        event["error"] = json!(message);
+        self.broadcast_enrollment(event);
+    }
+
+    /// Device-code driver thread: identity -> Start ->
+    /// show user code -> poll -> persist paused ->
+    /// confirming. The device code lives only in this
+    /// thread's stack; the credential transits from the
+    /// poll response straight into the identity store.
+    fn run_enrollment_attempt(
+        &self,
+        generation: u64,
+        origin: Origin,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let cancelled = |cancel: &AtomicBool| {
+            cancel.load(Ordering::SeqCst)
+                || self.stop.load(Ordering::SeqCst)
+        };
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(e) => {
+                self.finish_enrollment_error(generation,
+                    &format!("读取自有身份失败：{}", redact(&e)));
+                return;
+            }
+        };
+        // Identity is created only here, on explicit
+        // start (02 §3.2 step 1: load or create, never
+        // overwrite a corrupt store -- open already
+        // refused in that case).
+        let public = {
+            let mut store = store.lock().unwrap();
+            match store.load_or_create_host_identity(now_secs()) {
+                Ok(view) => view.public_key,
+                Err(e) => {
+                    drop(store);
+                    self.finish_enrollment_error(generation,
+                        &format!("创建自有身份失败：{e}"));
+                    return;
+                }
+            }
+        };
+        if cancelled(&cancel) {
+            return;
+        }
+        let cfg = TransportConfig::default();
+        let req = match start_enrollment_request(
+            &origin, &host_info(), &public)
+        {
+            Ok(req) => req,
+            Err(e) => {
+                self.finish_enrollment_error(generation,
+                    &format!("注册请求无效：{e}"));
+                return;
+            }
+        };
+        let body = match execute_rpc(&cfg, &req, None) {
+            Ok(body) => body,
+            Err(e) => {
+                if cancelled(&cancel) {
+                    return;
+                }
+                let message = match &e {
+                    TransportError::HttpStatus { code, .. } => {
+                        let mut enroll =
+                            self.enroll.lock().unwrap();
+                        if let Some(attempt) =
+                            enroll.attempt.as_mut()
+                        {
+                            if attempt.generation == generation {
+                                let _ = attempt.machine.handle(
+                                    EnrollmentEvent::StartFailed(
+                                        *code),
+                                    now_secs());
+                            }
+                        }
+                        match code {
+                            RpcErrorCode::ResourceExhausted =>
+                                "hub 繁忙，请稍后再试".to_string(),
+                            RpcErrorCode::InvalidArgument =>
+                                "hub 拒绝注册请求，可能需要更新 RunnerQt"
+                                    .to_string(),
+                            _ => format!(
+                                "注册请求失败：{}",
+                                redact(&e.to_string())),
+                        }
+                    }
+                    _ => format!(
+                        "注册请求失败：{}",
+                        redact(&e.to_string())),
+                };
+                self.finish_enrollment_error(
+                    generation, &message);
+                return;
+            }
+        };
+        if cancelled(&cancel) {
+            return;
+        }
+        let start = match parse_start_enrollment_response(
+            &origin, &body)
+        {
+            Ok(start) => start,
+            Err(e) => {
+                self.finish_enrollment_error(generation,
+                    &format!(
+                        "hub 返回的注册数据校验失败，已停止\
+                         （可能需要更新 RunnerQt）：{e}"));
+                return;
+            }
+        };
+        let expires_at = now_secs() + start.expires_in_secs;
+        let deadline = std::time::Instant::now()
+            + Duration::from_secs(start.expires_in_secs + 300);
+        {
+            let mut enroll = self.enroll.lock().unwrap();
+            match enroll.attempt.as_mut() {
+                Some(attempt)
+                    if attempt.generation == generation
+                        && !cancelled(&cancel) =>
+                {
+                    let _ = attempt.machine.handle(
+                        EnrollmentEvent::StartSucceeded(
+                            start.clone()),
+                        now_secs());
+                    attempt.snapshot =
+                        enrollment_awaiting_event(
+                            &start.user_code,
+                            &start.verification_uri,
+                            &start.verification_uri_complete,
+                            expires_at);
+                }
+                _ => return,
+            }
+        }
+        self.broadcast_enrollment_status();
+        let interval =
+            Duration::from_secs(start.interval_secs.max(1));
+        loop {
+            // Interruptible poll-interval sleep.
+            let wake = std::time::Instant::now() + interval;
+            while std::time::Instant::now() < wake {
+                if cancelled(&cancel) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if std::time::Instant::now() > deadline {
+                self.finish_enrollment_error(generation,
+                    "注册已过期，请重新开始");
+                return;
+            }
+            let req = poll_enrollment_request(
+                &origin, &start.device_code);
+            let body = match execute_rpc(&cfg, &req, None) {
+                Ok(body) => body,
+                Err(_) => {
+                    // Polling tolerates network failure
+                    // until the recovery deadline.
+                    let mut enroll = self.enroll.lock().unwrap();
+                    if let Some(attempt) =
+                        enroll.attempt.as_mut()
+                    {
+                        if attempt.generation == generation {
+                            let _ = attempt.machine.handle(
+                                EnrollmentEvent::PollNetworkFailed,
+                                now_secs());
+                        }
+                    }
+                    continue;
+                }
+            };
+            if cancelled(&cancel) {
+                // Late approval after cancel: discard,
+                // persist nothing.
+                return;
+            }
+            match parse_poll_enrollment_response(&origin, &body) {
+                Ok(PollParse::Pending) => {
+                    let expired = {
+                        let mut enroll =
+                            self.enroll.lock().unwrap();
+                        match enroll.attempt.as_mut() {
+                            Some(attempt)
+                                if attempt.generation
+                                    == generation =>
+                            {
+                                let _ = attempt.machine.handle(
+                                    EnrollmentEvent::PollPending,
+                                    now_secs());
+                                matches!(
+                                    attempt.machine.state,
+                                    EnrollmentState::Stopped {
+                                        reason:
+                                            StoppedReason::Expired
+                                    })
+                            }
+                            _ => return,
+                        }
+                    };
+                    if expired {
+                        self.finish_enrollment_error(
+                            generation,
+                            "注册已过期，请重新开始");
+                        return;
+                    }
+                }
+                Ok(PollParse::Denied) => {
+                    self.finish_enrollment_error(generation,
+                        "注册已被拒绝（网页端未批准）");
+                    return;
+                }
+                Ok(PollParse::Expired) => {
+                    self.finish_enrollment_error(generation,
+                        "注册已过期，请重新开始");
+                    return;
+                }
+                Ok(PollParse::Approved {
+                    approved,
+                    credential_value,
+                }) => {
+                    // Persist paused + transition to
+                    // confirming under the enroll lock,
+                    // serialised against cancel: either
+                    // cancel won first (persist nothing)
+                    // or the attempt is confirming and
+                    // cancel becomes reject-cleanup.
+                    let snapshot = {
+                        let mut enroll =
+                            self.enroll.lock().unwrap();
+                        match enroll.attempt.as_mut() {
+                            Some(attempt)
+                                if attempt.generation
+                                    == generation
+                                    && !cancelled(&cancel) =>
+                            {
+                                let stored = store
+                                    .lock().unwrap()
+                                    .store_enrollment_paused(
+                                        &origin,
+                                        &approved,
+                                        &credential_value,
+                                        false,
+                                        true);
+                                if let Err(e) = stored {
+                                    drop(enroll);
+                                    self.finish_enrollment_error(
+                                        generation,
+                                        &format!(
+                                            "保存注册凭据失败：{e}"));
+                                    return;
+                                }
+                                let _ = attempt.machine.handle(
+                                    EnrollmentEvent::PollApproved(
+                                        approved.clone()),
+                                    now_secs());
+                                attempt.snapshot =
+                                    enrollment_confirming_event(
+                                        &approved.account,
+                                        &approved.host_id,
+                                        &origin);
+                                attempt.snapshot.clone()
+                            }
+                            _ => return,
+                        }
+                    };
+                    self.broadcast_enrollment(snapshot);
+                    return;
+                }
+                Err(e) => {
+                    self.finish_enrollment_error(generation,
+                        &format!(
+                            "hub 返回的注册数据校验失败，已停止\
+                             （可能需要更新 RunnerQt）：{e}"));
+                    return;
+                }
+            }
         }
     }
 }
@@ -239,12 +1124,24 @@ pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
         direct,
         op: Mutex::new(()),
         inner: Mutex::new(SharedInner::default()),
+        relay_stop: Arc::new(AtomicBool::new(false)),
+        enroll: Mutex::new(EnrollState::default()),
     });
     {
         let shared = shared.clone();
         runtime.install_remote_controller(Arc::new(move |own| {
             shared.set_remote(own)
         }));
+    }
+    {
+        // Enrollment commands work even when companion
+        // host and remote client are both off (default):
+        // registering is an explicit Settings action,
+        // and the store opens lazily on first command.
+        let shared = shared.clone();
+        runtime.install_enrollment_controller(Arc::new(
+            move |cmd| shared.handle_enrollment(cmd),
+        ));
     }
     if enabled {
         if let Err(e) = shared.ensure_host() {
@@ -259,14 +1156,17 @@ pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
 }
 
 fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
+            relay_stop: Arc<AtomicBool>,
             direct: Option<String>,
-            store: Arc<Mutex<IdentityStore>>) -> Result<(), String> {
+            store: Arc<Mutex<IdentityStore>>,
+            on_activated: Arc<dyn Fn() + Send + Sync>)
+    -> Result<(), String> {
     let private = {
         let mut store = store.lock().unwrap();
         store.load_or_create_host_identity(now_secs()).map_err(|e| e.to_string())?;
         *store.host_private_key().ok_or("no identity")?
     };
-    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "runner-qt".into());
+    let hostname = host_info().hostname;
     let mut config = HostConfig::new(private, hostname.clone());
     // A malformed persisted/env direct address must not
     // brick the relay loop: log it and serve relay only.
@@ -288,35 +1188,48 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
         spawn_direct_listener(sa, driver.clone(), stop.clone()).map_err(|e| e.to_string())?;
         eprintln!("[runner-qt companion] direct {sa}");
     }
-    // Relay loop with reconnect backoff.
-    let host_info = HostInfo { hostname, platform: if cfg!(windows) {"windows".into()} else {"linux".into()},
-        arch: std::env::consts::ARCH.into(), os_version: String::new(),
-        runner_version: env!("CARGO_PKG_VERSION").into() };
+    // Relay loop with reconnect backoff. The 1 s idle
+    // cadence bounds how long a fresh enrollment /
+    // confirm / resume waits before connecting.
+    let host_info = host_info();
     let mut attempt = 0u32;
     while !stop.load(Ordering::SeqCst) {
         let enrollment = { store.lock().unwrap().enrollment() };
         let Some(enr) = enrollment else {
-            std::thread::sleep(Duration::from_secs(5)); continue;
+            std::thread::sleep(Duration::from_secs(1)); continue;
         };
-        if enr.paused { std::thread::sleep(Duration::from_secs(5)); continue; }
+        if enr.paused || relay_stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(1)); continue;
+        }
         let credential = { store.lock().unwrap().credential_for_origin(&enr.origin) };
-        let Some(credential) = credential else { std::thread::sleep(Duration::from_secs(5)); continue; };
+        let Some(credential) = credential else { std::thread::sleep(Duration::from_secs(1)); continue; };
         let cfg = TransportConfig::default();
         match connect_relay_host(&cfg, &enr.origin, &enr.relay_url, &credential, Duration::from_secs(15)) {
             Ok(mut ws) => { ws.set_write_timeout(Some(Duration::from_secs(10)));
                 attempt = 0;
                 let (tx, rx) = std::sync::mpsc::channel::<RelayWelcome>();
                 let store2 = store.clone();
+                let on_activated = on_activated.clone();
                 std::thread::spawn(move || {
                     if let Ok(w) = rx.recv() {
                         let _ = store2.lock().unwrap().mark_enrollment_activated(Some(&w.name));
+                        on_activated();
                     }
                 });
-                let end = serve_relay_host(ws, driver.clone(), &host_info, Some(&enr.host_id), stop.clone(), Some(tx));
+                // relay_stop ends this connection on
+                // pause/sign-out; daemon stop also ends
+                // it via driver.stop inside serve.
+                let end = serve_relay_host(ws, driver.clone(), &host_info, Some(&enr.host_id), relay_stop.clone(), Some(tx));
                 eprintln!("[runner-qt companion] relay ended {end:?}");
                 if matches!(end, RelayEnd::Closed { code: Some(4001|4003), .. }) { break; }
             }
             Err(e) => eprintln!("[runner-qt companion] relay connect {e}"),
+        }
+        if relay_stop.load(Ordering::SeqCst) {
+            // Paused/signing out: no reconnect backoff,
+            // the loop top re-checks the paused flag.
+            attempt = 0;
+            continue;
         }
         attempt += 1;
         let delay = reconnect_delay_ms(attempt, now_secs().wrapping_mul(2654435761));
@@ -325,42 +1238,66 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
     Ok(())
 }
 
-/// Enrollment driver: start + poll until approved/denied/
-/// expired, persist credential atomically via store.
-pub fn enroll(store: &mut IdentityStore, origin: &Origin, host: &HostInfo,
-              on_code: &dyn Fn(&str, &str), stop: &AtomicBool) -> Result<ApprovedEnrollment, String> {
-    store.load_or_create_host_identity(now_secs()).map_err(|e| e.to_string())?;
-    let public = store.host_identity().ok_or("no identity")?.public_key;
-    let cfg = TransportConfig::default();
-    let req = start_enrollment_request(origin, host, &public).map_err(|e| e.to_string())?;
-    let body = execute_rpc(&cfg, &req, None).map_err(|e| e.to_string())?;
-    let start = parse_start_enrollment_response(origin, &body).map_err(|e| e.to_string())?;
-    on_code(&start.user_code, &start.verification_uri_complete);
-    let deadline = std::time::Instant::now() + Duration::from_secs(start.expires_in_secs + 300);
-    while std::time::Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_secs(start.interval_secs.max(1)));
-        let req = poll_enrollment_request(origin, &start.device_code);
-        let body = match execute_rpc(&cfg, &req, None) { Ok(b) => b, Err(_) => continue };
-        match parse_poll_enrollment_response(origin, &body).map_err(|e| e.to_string())? {
-            PollParse::Pending => continue,
-            PollParse::Denied => return Err("enrollment denied".into()),
-            PollParse::Expired => return Err("enrollment expired".into()),
-            PollParse::Approved { approved, credential_value } => {
-                store.store_enrollment(origin, &approved, &credential_value, false).map_err(|e| e.to_string())?;
-                return Ok(approved);
-            }
-        }
-    }
-    Err("enrollment timed out".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::resolve_config;
-    use super::{Shared, SharedInner};
+    use super::{
+        enrollment_awaiting_event, enrollment_confirming_event,
+        enrollment_enrolled_event, enrollment_idle_event,
+        EnrollState, Shared, SharedInner,
+    };
     use crate::daemon_runtime::{DaemonConfig, Runtime};
-    use std::sync::atomic::AtomicBool;
+    use crate::hub::{Account, ApprovedEnrollment, Origin};
+    use crate::identity_store::EnrollmentView;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    fn test_shared(tag: &str) -> (Arc<Shared>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "runner-qt-own-host-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = Runtime::new(
+            DaemonConfig::default().with_sessions_file(None),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared {
+            runtime,
+            stop: Arc::new(AtomicBool::new(false)),
+            dir: dir.clone(),
+            direct: None,
+            op: Mutex::new(()),
+            inner: Mutex::new(SharedInner::default()),
+            relay_stop: Arc::new(AtomicBool::new(false)),
+            enroll: Mutex::new(EnrollState::default()),
+        });
+        (shared, dir)
+    }
+
+    /// Pre-enroll the temp store at a loopback origin
+    /// nothing listens on (sign-out RPC fails fast,
+    /// local delete still lands).
+    fn pre_enroll(shared: &Shared) {
+        let origin = Origin::parse("http://127.0.0.1:1").unwrap();
+        let store = shared.store().unwrap();
+        let mut store = store.lock().unwrap();
+        store.load_or_create_host_identity(1).unwrap();
+        let approved = ApprovedEnrollment {
+            host_id: "host-1".into(),
+            relay_url: origin.relay_host_url(),
+            account: Account {
+                username: "boss".into(),
+                display_name: "Boss".into(),
+            },
+            claim_expires_at: "2099-01-01T00:00:00Z".into(),
+        };
+        // rhc_ + 43 chars, format-valid test credential.
+        let credential = format!("rhc_{}", "a".repeat(43));
+        store
+            .store_enrollment_paused(
+                &origin, &approved, &credential, false, true)
+            .unwrap();
+    }
 
     #[test]
     fn shared_remote_start_stop_idempotent() {
@@ -380,6 +1317,8 @@ mod tests {
             direct: None,
             op: Mutex::new(()),
             inner: Mutex::new(SharedInner::default()),
+            relay_stop: Arc::new(AtomicBool::new(false)),
+            enroll: Mutex::new(EnrollState::default()),
         };
         // One store Arc shared by every caller (host +
         // client), opened lazily.
@@ -423,4 +1362,373 @@ mod tests {
             resolve_config(true, "0.0.0.0:41920", None, Some("")),
             (true, None));
     }
+
+    #[test]
+    fn enrollment_event_shaping_has_no_secrets() {
+        let awaiting = enrollment_awaiting_event(
+            "BCDF-GHJK",
+            "https://runner.yeelinks.com.cn/hosts/add",
+            "https://runner.yeelinks.com.cn/hosts/add?code=BCDF-GHJK",
+            1_900_000_000);
+        assert_eq!(awaiting["event"], "enrollment");
+        assert_eq!(awaiting["state"], "awaitingApproval");
+        assert_eq!(awaiting["userCode"], "BCDF-GHJK");
+        assert_eq!(awaiting["expiresAtSecs"], 1_900_000_000u64);
+        let origin = Origin::default_hub();
+        let account = Account {
+            username: "boss".into(),
+            display_name: "Boss".into(),
+        };
+        let confirming = enrollment_confirming_event(
+            &account, "host-1", &origin);
+        assert_eq!(confirming["state"], "confirmingAccount");
+        assert_eq!(confirming["account"]["username"], "boss");
+        let view = EnrollmentView {
+            origin: origin.clone(),
+            host_id: "host-1".into(),
+            relay_url: origin.relay_host_url(),
+            account,
+            host_name: Some("HP".into()),
+            fingerprint:
+                crate::hub::Fingerprint::parse(
+                    "300c 9c96 03b9 2a4b 39ed").unwrap(),
+            activated: true,
+            claim_expires_at: "2099-01-01T00:00:00Z".into(),
+            paused: false,
+            has_credential: true,
+        };
+        let enrolled = enrollment_enrolled_event(&view, None);
+        assert_eq!(enrolled["state"], "enrolled");
+        assert_eq!(enrolled["hostName"], "HP");
+        assert_eq!(enrolled["activated"], true);
+        assert_eq!(enrolled["paused"], false);
+        let idle = enrollment_idle_event(None, Some("x"));
+        assert_eq!(idle["state"], "idle");
+        assert!(idle["fingerprint"].is_null());
+        // No shaping output may carry secret material.
+        for event in [awaiting, confirming, enrolled, idle] {
+            let text = event.to_string();
+            for secret in ["deviceCode", "credential", "rhc_"] {
+                assert!(!text.contains(secret),
+                        "{secret} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn enrollment_status_idle_creates_no_identity() {
+        let (shared, dir) = test_shared("idle");
+        let event = shared.enrollment_status_event();
+        assert_eq!(event["state"], "idle");
+        assert!(event["fingerprint"].is_null());
+        // Status is read-only: no identity provisioned,
+        // no hub contact (default off / no auto enroll).
+        let store = shared.store().unwrap();
+        assert!(store.lock().unwrap().host_identity().is_none());
+        drop(store);
+        // Pause/confirm/cancel with nothing enrolled are
+        // harmless status reports.
+        shared.pause_enrollment(true);
+        shared.confirm_enrollment(true);
+        shared.cancel_enrollment();
+        assert_eq!(
+            shared.enrollment_status_event()["state"], "idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_pause_resume_and_start_when_enrolled() {
+        let (shared, dir) = test_shared("pause");
+        pre_enroll(&shared);
+        let event = shared.enrollment_status_event();
+        assert_eq!(event["state"], "enrolled");
+        assert_eq!(event["paused"], true);
+        assert_eq!(event["activated"], false);
+        assert_eq!(event["account"]["username"], "boss");
+        // Start while enrolled: report, no new attempt.
+        shared.start_enrollment(None);
+        assert!(shared.enroll.lock().unwrap().attempt.is_none());
+        assert_eq!(
+            shared.enrollment_status_event()["state"], "enrolled");
+        // Resume clears paused + relay_stop; pause sets both.
+        shared.pause_enrollment(false);
+        assert!(!shared.relay_stop.load(Ordering::SeqCst));
+        assert_eq!(
+            shared.enrollment_status_event()["paused"], false);
+        shared.pause_enrollment(true);
+        assert!(shared.relay_stop.load(Ordering::SeqCst));
+        assert_eq!(
+            shared.enrollment_status_event()["paused"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_sign_out_deletes_local_when_hub_down() {
+        let (shared, dir) = test_shared("signout");
+        pre_enroll(&shared);
+        shared
+            .handle_enrollment(
+                &json!({"cmd": "enrollmentSignOut", "host": ""}))
+            .unwrap();
+        // Cleanup thread: SignOutHost to 127.0.0.1:1
+        // fails, local enrollment still deleted.
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(10);
+        loop {
+            let event = shared.enrollment_status_event();
+            if event["state"] == "idle" {
+                // Identity survives (fingerprint stable).
+                assert!(event["fingerprint"].is_string());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline,
+                    "sign-out stuck at {event}");
+            std::thread::sleep(
+                std::time::Duration::from_millis(50));
+        }
+        let store = shared.store().unwrap();
+        let store = store.lock().unwrap();
+        assert!(store.enrollment().is_none());
+        assert!(store.host_identity().is_some());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// End-to-end enrollment driver against a loopback
+    /// fake hub: start -> awaiting (user code shown,
+    /// device code never in the event) -> approved ->
+    /// confirming (persisted paused) -> confirm ->
+    /// enrolled unpaused -> sign out -> idle.
+    #[test]
+    fn enrollment_driver_against_fake_hub() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let credential = format!("rhc_{}", "b".repeat(43));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = {
+            let seen = seen.clone();
+            let origin = origin.clone();
+            let credential = credential.clone();
+            std::thread::spawn(move || {
+                let mut polls = 0;
+                // start + 2 polls + sign-out
+                for _ in 0..4 {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader =
+                        BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0usize;
+                    let mut auth = String::new();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line.is_empty() {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) =
+                            lower.strip_prefix("content-length:")
+                        {
+                            content_length =
+                                v.trim().parse().unwrap_or(0);
+                        }
+                        if lower.starts_with("authorization:") {
+                            auth = line.trim().to_string();
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    reader.read_exact(&mut body).unwrap();
+                    let path = request_line
+                        .split_whitespace().nth(1)
+                        .unwrap_or("").to_string();
+                    seen.lock().unwrap().push(format!(
+                        "{path} auth={} body={}",
+                        if auth.is_empty() { "none" }
+                        else { "bearer" },
+                        String::from_utf8_lossy(&body)));
+                    let response = if path.ends_with(
+                        "StartEnrollment")
+                    {
+                        json!({
+                            "deviceCode": "secret-device-code",
+                            "userCode": "BCDF-GHJK",
+                            "verificationUri":
+                                format!("{origin}/hosts/add"),
+                            "verificationUriComplete": format!(
+                                "{origin}/hosts/add?code=BCDF-GHJK"),
+                            "expiresIn": 600,
+                            "interval": 1,
+                        })
+                    } else if path.ends_with("PollEnrollment") {
+                        polls += 1;
+                        if polls == 1 {
+                            json!({"state":
+                                "ENROLLMENT_STATE_PENDING"})
+                        } else {
+                            json!({
+                                "state":
+                                    "ENROLLMENT_STATE_APPROVED",
+                                "hostId": "host-9",
+                                "credential": credential,
+                                "relayUrl": format!(
+                                    "ws://127.0.0.1:{port}/relay/host"),
+                                "account": {
+                                    "username": "boss",
+                                    "displayName": "Boss"},
+                                "claimExpiresAt":
+                                    "2099-01-01T00:00:00Z",
+                            })
+                        }
+                    } else {
+                        json!({})
+                    };
+                    let payload = response.to_string();
+                    let mut stream = stream;
+                    write!(stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: \
+                         application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{}",
+                        payload.len(), payload).unwrap();
+                }
+            })
+        };
+        let (shared, dir) = test_shared("fakehub");
+        let wait_state = |want: &str| {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(15);
+            loop {
+                let event = shared.enrollment_status_event();
+                if event["state"] == want {
+                    return event;
+                }
+                assert!(std::time::Instant::now() < deadline,
+                        "stuck waiting {want}: {event}");
+                std::thread::sleep(
+                    std::time::Duration::from_millis(50));
+            }
+        };
+        shared.start_enrollment(Some(&origin));
+        let awaiting = wait_state("awaitingApproval");
+        assert_eq!(awaiting["userCode"], "BCDF-GHJK");
+        assert!(!awaiting.to_string()
+            .contains("secret-device-code"));
+        assert!(!awaiting.to_string().contains("deviceCode"));
+        let confirming = wait_state("confirmingAccount");
+        assert_eq!(confirming["account"]["username"], "boss");
+        assert_eq!(confirming["hostId"], "host-9");
+        assert!(!confirming.to_string().contains(&credential));
+        // Persisted paused until confirmation.
+        {
+            let store = shared.store().unwrap();
+            let view = store.lock().unwrap()
+                .enrollment().unwrap();
+            assert!(view.paused && !view.activated);
+        }
+        shared.confirm_enrollment(true);
+        let enrolled = wait_state("enrolled");
+        assert_eq!(enrolled["paused"], false);
+        assert_eq!(enrolled["hostId"], "host-9");
+        shared.sign_out_enrollment();
+        let idle = wait_state("idle");
+        assert!(idle["fingerprint"].is_string());
+        server.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[0].contains("StartEnrollment"));
+        assert!(seen[0].contains("hostKey"));
+        assert!(seen[1].contains("PollEnrollment"));
+        assert!(seen[1].contains("secret-device-code"));
+        assert!(seen[3].contains("SignOutHost"));
+        assert!(seen[3].contains("auth=bearer"));
+        // Credential itself never in recorded request
+        // bodies (Bearer header only, redacted above).
+        assert!(!seen.join("\n").contains(&credential));
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel while awaiting approval: polling stops,
+    /// nothing persists, status returns to idle.
+    #[test]
+    fn enrollment_cancel_while_awaiting_persists_nothing() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let server_origin = origin.clone();
+        std::thread::spawn(move || loop {
+            let origin = &server_origin;
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader =
+                BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err()
+                    || line == "\r\n" || line.is_empty()
+                {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let response = if request_line
+                .contains("StartEnrollment")
+            {
+                json!({
+                    "deviceCode": "secret-device-code",
+                    "userCode": "BCDF-GHJK",
+                    "verificationUri":
+                        format!("{origin}/hosts/add"),
+                    "verificationUriComplete": format!(
+                        "{origin}/hosts/add?code=BCDF-GHJK"),
+                    "expiresIn": 600,
+                    "interval": 1,
+                })
+            } else {
+                json!({"state": "ENROLLMENT_STATE_PENDING"})
+            };
+            let payload = response.to_string();
+            let mut stream = stream;
+            let _ = write!(stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: \
+                 application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                payload.len(), payload);
+        });
+        let (shared, dir) = test_shared("cancel");
+        shared.start_enrollment(Some(&origin));
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(15);
+        while shared.enrollment_status_event()["state"]
+            != "awaitingApproval"
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(
+                std::time::Duration::from_millis(50));
+        }
+        shared.cancel_enrollment();
+        assert_eq!(
+            shared.enrollment_status_event()["state"], "idle");
+        let store = shared.store().unwrap();
+        assert!(store.lock().unwrap().enrollment().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

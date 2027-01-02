@@ -1041,6 +1041,12 @@ private:
     // Rebuilds account node rows from orderedHosts() (same node
     // set/order as the Add Session picker) while Settings open.
     std::function<void()> rebuildDirectTable_;
+    // Own enrollment state (last `enrollment` event from
+    // the own daemon; empty until the account page first
+    // queries it -- nothing enrolls or connects at
+    // startup). Settings section refresh hook while open.
+    QJsonObject enrollment_;
+    std::function<void()> refreshEnrollmentUi_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     // Host catalog runtimes the host offers (available &&

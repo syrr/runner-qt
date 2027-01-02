@@ -728,6 +728,197 @@ void MainWindow::openSettings(int page) {
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
     }
+    // Own enrollment (P1): register the own daemon's
+    // identity with the hub via device code. Default
+    // not enrolled; nothing starts until 开始注册 is
+    // clicked. The daemon owns the flow + credential;
+    // this section only renders `enrollment` events and
+    // sends enrollment* commands. Status is queried
+    // when the account page is shown (connect-or-spawn
+    // the own daemon; companion host itself stays
+    // default off and is toggled above).
+    {
+        auto *heading = sectionHeading("自有身份注册", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *status = new QLabel("尚未查询注册状态", directPage);
+        status->setWordWrap(true);
+        dLayout->addWidget(status);
+        auto *detail = new QLabel(directPage);
+        detail->setWordWrap(true);
+        detail->setTextInteractionFlags(
+            Qt::TextSelectableByMouse);
+        detail->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(detail);
+        auto *row = new QHBoxLayout;
+        auto *startBtn = new QPushButton("开始注册", directPage);
+        auto *openBtn =
+            new QPushButton("打开授权页面", directPage);
+        auto *cancelBtn = new QPushButton("取消", directPage);
+        auto *confirmBtn =
+            new QPushButton("确认账号", directPage);
+        auto *rejectBtn = new QPushButton("拒绝", directPage);
+        auto *pauseBtn =
+            new QPushButton("暂停 relay", directPage);
+        auto *resumeBtn =
+            new QPushButton("恢复 relay", directPage);
+        auto *signOutBtn =
+            new QPushButton("注销自有身份", directPage);
+        auto *refreshBtn =
+            new QPushButton("刷新状态", directPage);
+        for (auto *btn : {startBtn, openBtn, cancelBtn,
+                          confirmBtn, rejectBtn, pauseBtn,
+                          resumeBtn, signOutBtn, refreshBtn})
+            row->addWidget(btn);
+        row->addStretch();
+        dLayout->addLayout(row);
+        connect(startBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentStart"},
+                         {"host", ""}});
+        });
+        connect(openBtn, &QPushButton::clicked, this, [this] {
+            QString url =
+                enrollment_["verificationUriComplete"].toString();
+            if (url.isEmpty())
+                url = enrollment_["verificationUri"].toString();
+            // Daemon already validated same-origin with
+            // the hub; re-check the scheme before handing
+            // it to the shell.
+            if (url.startsWith("https://") ||
+                url.startsWith("http://"))
+                QDesktopServices::openUrl(QUrl(url));
+        });
+        connect(cancelBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentCancel"},
+                         {"host", ""}});
+        });
+        connect(confirmBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentConfirm"},
+                         {"host", ""}, {"accept", true}});
+        });
+        connect(rejectBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentConfirm"},
+                         {"host", ""}, {"accept", false}});
+        });
+        connect(pauseBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentPause"},
+                         {"host", ""}, {"paused", true}});
+        });
+        connect(resumeBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentPause"},
+                         {"host", ""}, {"paused", false}});
+        });
+        connect(signOutBtn, &QPushButton::clicked, this, [this] {
+            auto answer = QMessageBox::question(
+                this, "注销自有身份",
+                "注销会删除本机保存的自有注册凭据，并向 hub "
+                "注销这台电脑（不影响官方 Runner 的登录）。\n"
+                "本机身份与配对保留，重新注册后指纹不变。\n\n"
+                "确定注销？",
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+            if (answer != QMessageBox::Yes) return;
+            sendCommand({{"cmd", "enrollmentSignOut"},
+                         {"host", ""}});
+        });
+        connect(refreshBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "enrollmentStatus"},
+                         {"host", ""}});
+        });
+        auto refreshUi = [this, status, detail, startBtn,
+                          openBtn, cancelBtn, confirmBtn,
+                          rejectBtn, pauseBtn, resumeBtn,
+                          signOutBtn, refreshBtn] {
+            QString state = enrollment_["state"].toString();
+            bool paused = enrollment_["paused"].toBool();
+            bool activated = enrollment_["activated"].toBool();
+            QString text = QString::fromStdString(
+                settings_logic::enrollmentStatusText(
+                    state.toStdString(), paused, activated));
+            QString error = enrollment_["error"].toString();
+            if (!error.isEmpty()) text += "\n" + error;
+            status->setText(text);
+            QStringList lines;
+            QString userCode =
+                enrollment_["userCode"].toString();
+            if (!userCode.isEmpty())
+                lines.append("用户码：" + userCode);
+            QString uri =
+                enrollment_["verificationUriComplete"].toString();
+            if (uri.isEmpty())
+                uri = enrollment_["verificationUri"].toString();
+            if (!uri.isEmpty())
+                lines.append("授权页面：" + uri);
+            qint64 expiresAt =
+                enrollment_["expiresAtSecs"].toVariant()
+                    .toLongLong();
+            if (expiresAt > 0)
+                lines.append(
+                    "授权过期：" +
+                    QDateTime::fromSecsSinceEpoch(expiresAt)
+                        .toString("yyyy-MM-dd HH:mm:ss"));
+            QJsonObject account =
+                enrollment_["account"].toObject();
+            QString user = QString::fromStdString(
+                settings_logic::accountUserText(
+                    account["displayName"].toString()
+                        .toStdString(),
+                    account["username"].toString()
+                        .toStdString()));
+            if (!user.isEmpty())
+                lines.append("账号：" + user);
+            QString hostName =
+                enrollment_["hostName"].toString();
+            if (!hostName.isEmpty())
+                lines.append("本机名称：" + hostName);
+            QString origin = enrollment_["origin"].toString();
+            if (!origin.isEmpty())
+                lines.append("服务：" + origin);
+            QString fingerprint =
+                enrollment_["fingerprint"].toString();
+            if (!fingerprint.isEmpty())
+                lines.append("指纹：" + fingerprint);
+            detail->setText(lines.join("\n"));
+            detail->setVisible(!lines.isEmpty());
+            auto buttons = settings_logic::enrollmentButtons(
+                state.toStdString(), paused, !uri.isEmpty());
+            startBtn->setEnabled(buttons.start);
+            openBtn->setEnabled(buttons.openUrl);
+            cancelBtn->setEnabled(buttons.cancel);
+            confirmBtn->setEnabled(buttons.confirm);
+            rejectBtn->setEnabled(buttons.reject);
+            pauseBtn->setEnabled(buttons.pause);
+            resumeBtn->setEnabled(buttons.resume);
+            signOutBtn->setEnabled(buttons.signOut);
+            refreshBtn->setEnabled(buttons.refresh);
+        };
+        refreshEnrollmentUi_ = refreshUi;
+        refreshUi();
+        // Query on first show of the account page (and
+        // every return to it): spawns/connects the own
+        // daemon only then, never at app startup.
+        connect(navGroup, &QButtonGroup::idClicked, this,
+                [this](int id) {
+                    if (id == settings_logic::kAccountPage)
+                        sendCommand(
+                            {{"cmd", "enrollmentStatus"},
+                             {"host", ""}});
+                });
+        auto *note = new QLabel(
+            "默认未注册，不会自动注册。点击「开始注册」后，"
+            "自有 daemon 会生成本机身份并向 hub 申请用户码；"
+            "在浏览器打开授权页面、登录并批准这台电脑后，"
+            "回到这里确认账号。注册凭据只保存在自有 daemon "
+            "的身份库中，界面不显示、日志不记录。注册后账号"
+            "目录里会多一台自有电脑，与官方 Runner 的登录"
+            "互不影响；relay 上线还需上方 companion host "
+            "启用（默认关闭）。暂停 relay 只断开 relay "
+            "上线，不注销、不影响直连与远程 client。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+    }
     // runnerd management (boss 2026-12-31): process/IPC
     // status, start (exe-dir copy / official copy / upstream
     // download), takeover restart.
@@ -1339,6 +1530,8 @@ void MainWindow::openSettings(int page) {
     int startPage = settings_logic::resolvePage(page);
     navGroup->button(startPage)->setChecked(true);
     pages->setCurrentIndex(startPage);
+    if (startPage == settings_logic::kAccountPage)
+        sendCommand({{"cmd", "enrollmentStatus"}, {"host", ""}});
     auto *outer = new QVBoxLayout;
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(body, 1);
@@ -1354,6 +1547,7 @@ void MainWindow::openSettings(int page) {
     directTable_ = nullptr;
     directTableHosts_.clear();
     rebuildDirectTable_ = nullptr;
+    refreshEnrollmentUi_ = nullptr;
     settingsUpdateStatus_ = nullptr;
     settingsCheckBtn_ = nullptr;
     settingsRestartBtn_ = nullptr;

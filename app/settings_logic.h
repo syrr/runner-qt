@@ -146,4 +146,70 @@ inline std::string accountUserText(const std::string &display,
     if (username.empty() || username == display) return display;
     return display + "（" + username + "）";
 }
+
+// Own enrollment (P1, Settings -> 账户 -> 自有身份注册）:
+// the own daemon registers its identity with the hub via
+// device code; state arrives as `enrollment` events
+// (idle/starting/awaitingApproval/confirmingAccount/
+// enrolled/signingOut/error). Pure shaping for the
+// section's status line and button enablement; the
+// dialog wires the buttons to enrollment* commands.
+// Nothing here starts enrollment by itself.
+inline std::string enrollmentStatusText(const std::string &state,
+                                        bool paused,
+                                        bool activated) {
+    if (state == "starting") return "正在向 hub 申请注册…";
+    if (state == "awaitingApproval")
+        return "等待网页授权：打开授权页面并批准这台电脑";
+    if (state == "confirmingAccount")
+        return "网页已批准，请确认账号";
+    if (state == "signingOut") return "正在注销自有身份…";
+    if (state == "error") return "注册状态读取失败";
+    if (state == "enrolled") {
+        if (paused)
+            return activated ? "已注册（relay 已暂停）"
+                             : "已注册（未激活，relay 已暂停）";
+        return activated ? "已注册（已激活）"
+                         : "已注册（未激活：启用 companion host "
+                           "并重启自有 daemon 后首次 relay "
+                           "连接时激活）";
+    }
+    if (state == "idle" || state.empty()) return "未注册";
+    return "未知状态（" + state + "）";
+}
+
+struct EnrollmentButtons {
+    bool start = false;
+    bool openUrl = false;
+    bool cancel = false;
+    bool confirm = false;
+    bool reject = false;
+    bool pause = false;
+    bool resume = false;
+    bool signOut = false;
+    bool refresh = true;
+};
+
+inline EnrollmentButtons enrollmentButtons(
+        const std::string &state, bool paused,
+        bool hasVerificationUrl) {
+    EnrollmentButtons b;
+    if (state == "idle" || state.empty() || state == "error") {
+        b.start = true;
+    } else if (state == "awaitingApproval") {
+        b.openUrl = hasVerificationUrl;
+        b.cancel = true;
+    } else if (state == "starting") {
+        b.cancel = true;
+    } else if (state == "confirmingAccount") {
+        b.confirm = true;
+        b.reject = true;
+    } else if (state == "enrolled") {
+        b.pause = !paused;
+        b.resume = paused;
+        b.signOut = true;
+    }
+    // signingOut / unknown: refresh only.
+    return b;
+}
 } // namespace settings_logic

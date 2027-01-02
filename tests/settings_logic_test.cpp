@@ -183,6 +183,43 @@ int main() {
     CHECK(backendName(7) == "official");
     CHECK(localBackendText("own") == "自有 daemon");
     CHECK(localBackendText("official") == "本地进程");
+    // Own enrollment section shaping.
+    CHECK(enrollmentStatusText("idle", false, false) == "未注册");
+    CHECK(enrollmentStatusText("", false, false) == "未注册");
+    CHECK(enrollmentStatusText("starting", false, false)
+              .find("申请注册") != std::string::npos);
+    CHECK(enrollmentStatusText("awaitingApproval", false, false)
+              .find("网页授权") != std::string::npos);
+    CHECK(enrollmentStatusText("confirmingAccount", false, false)
+              .find("确认账号") != std::string::npos);
+    CHECK(enrollmentStatusText("enrolled", false, true) ==
+          "已注册（已激活）");
+    CHECK(enrollmentStatusText("enrolled", true, true) ==
+          "已注册（relay 已暂停）");
+    CHECK(enrollmentStatusText("enrolled", false, false)
+              .find("未激活") != std::string::npos);
+    CHECK(enrollmentStatusText("signingOut", false, false)
+              .find("注销") != std::string::npos);
+    {
+        auto b = enrollmentButtons("idle", false, false);
+        CHECK(b.start && b.refresh && !b.cancel && !b.signOut);
+        b = enrollmentButtons("awaitingApproval", false, true);
+        CHECK(!b.start && b.openUrl && b.cancel && !b.confirm);
+        b = enrollmentButtons("awaitingApproval", false, false);
+        CHECK(!b.openUrl && b.cancel);
+        b = enrollmentButtons("starting", false, false);
+        CHECK(b.cancel && !b.start);
+        b = enrollmentButtons("confirmingAccount", false, false);
+        CHECK(b.confirm && b.reject && !b.cancel && !b.signOut);
+        b = enrollmentButtons("enrolled", false, false);
+        CHECK(b.pause && !b.resume && b.signOut && !b.start);
+        b = enrollmentButtons("enrolled", true, false);
+        CHECK(!b.pause && b.resume && b.signOut);
+        b = enrollmentButtons("signingOut", false, false);
+        CHECK(b.refresh && !b.start && !b.signOut && !b.cancel);
+        b = enrollmentButtons("error", false, false);
+        CHECK(b.start && b.refresh);
+    }
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

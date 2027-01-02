@@ -48,8 +48,12 @@ pub enum OwnCmd {
     Cmd(Value),
     /// Raw terminal input: host + session + bytes.
     Input(String, String, Vec<u8>),
-    /// Backend/local-enabled gate. `active` = backend is
-    /// own AND 本机 enabled. Deactivation keeps the pipe
+    /// Backend/local-enabled/enrollment gate. `local` =
+    /// backend is own AND 本机 enabled; `remote` = remote
+    /// backend own; `enrollment` = an enrollment command
+    /// was sent this session (Settings account page), so
+    /// the pipe stays up for `enrollment` events even
+    /// when both backends are official. Deactivation keeps the pipe
     /// open but suppresses events/commands (closing only
     /// the writer half would leave the reader handle -- and
     /// the daemon's attach count -- alive anyway; draining
@@ -62,7 +66,8 @@ pub enum OwnCmd {
     /// switch back to official the official thread owns it
     /// and a racing "disconnected" here would overwrite its
     /// "connected".
-    SetActive { local: bool, remote: bool, down_message: Option<String> },
+    SetActive { local: bool, remote: bool, enrollment: bool,
+                down_message: Option<String> },
     /// One daemon frame from the reader thread, generation
     /// tagged like local.rs so a dead connection's frames
     /// never leak into the next one.
@@ -129,9 +134,10 @@ pub fn input_frame(session: &str, data: &[u8]) -> io::Result<Frame> {
 /// pipe is down (startup spawn race / daemon restart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownAction {
-    /// openSession: replay on connect (restored tabs open
-    /// before the daemon answers; dropping them left panes
-    /// blank forever on the official path).
+    /// openSession / enrollment*: replay on connect
+    /// (restored tabs open before the daemon answers;
+    /// an enrollment Start click during daemon spawn
+    /// must not be lost or error).
     QueueAttach,
     /// closeSession: cancels a queued attach.
     CancelAttach,
@@ -145,6 +151,11 @@ pub enum DownAction {
 }
 
 pub fn down_action(cmd: &Value) -> DownAction {
+    if crate::daemon_runtime::is_enrollment_cmd(
+        cmd["cmd"].as_str().unwrap_or(""))
+    {
+        return DownAction::QueueAttach;
+    }
     match cmd["cmd"].as_str().unwrap_or("") {
         "openSession" => DownAction::QueueAttach,
         "closeSession" => DownAction::CancelAttach,
@@ -158,12 +169,55 @@ pub fn down_action(cmd: &Value) -> DownAction {
 fn cmd_host(cmd: &Value) -> &str {
     cmd["host"].as_str().unwrap_or("local")
 }
+/// Gate triple: (local, remote, enrollment).
+type Active = (bool, bool, bool);
+
 fn host_active(host: &str, local: bool, remote: bool) -> bool {
     if host == "local" || host.is_empty() { local } else { remote }
 }
-fn event_active(event: &Value, local: bool, remote: bool) -> bool {
-    if event["event"].as_str() == Some("nodes") { return remote; }
-    host_active(event["host"].as_str().unwrap_or("local"), local, remote)
+fn cmd_active(cmd: &Value, active: Active) -> bool {
+    if crate::daemon_runtime::is_enrollment_cmd(
+        cmd["cmd"].as_str().unwrap_or(""))
+    {
+        return active.2;
+    }
+    host_active(cmd_host(cmd), active.0, active.1)
+}
+fn event_active(event: &Value, active: Active) -> bool {
+    // Enrollment state (and its synchronous errors) ride
+    // the enrollment gate, not the 本机 host gate: the
+    // account page must update while 本机 is official.
+    if event["event"].as_str() == Some("enrollment")
+        || crate::daemon_runtime::is_enrollment_cmd(
+            event["tag"].as_str().unwrap_or(""))
+    {
+        return active.2;
+    }
+    if event["event"].as_str() == Some("nodes") {
+        return active.1;
+    }
+    host_active(event["host"].as_str().unwrap_or("local"),
+                active.0, active.1)
+}
+fn any_active(active: Active) -> bool {
+    active.0 || active.1 || active.2
+}
+
+/// Queue a command for replay on connect. Attaches
+/// dedupe by (host, session); enrollment commands keep
+/// their order (start then cancel must both replay).
+fn queue_replay(pending: &mut Vec<Value>, cmd: Value) {
+    if cmd["cmd"].as_str() == Some("openSession") {
+        let session = cmd["session"].as_str().unwrap_or("");
+        let host = cmd_host(&cmd);
+        pending.retain(|c| !(cmd_host(c) == host
+            && c["session"].as_str() == Some(session)
+            && c["cmd"].as_str() == Some("openSession")));
+    }
+    if pending.len() >= 128 {
+        pending.remove(0);
+    }
+    pending.push(cmd);
 }
 fn input_key(host: &str, session: &str) -> String {
     if host == "local" { session.to_string() }
@@ -231,7 +285,7 @@ fn run_connected<S: ClientStream>(
     cmd_tx: &Sender<OwnCmd>,
     generation: u64,
     pending_attaches: &mut Vec<Value>,
-    active: &mut (bool, bool),
+    active: &mut Active,
 ) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(stream.clone_stream()?));
     let write_frame = |frame: &Frame| -> io::Result<()> {
@@ -304,8 +358,8 @@ fn run_connected<S: ClientStream>(
                 }
             }
             Ok(OwnCmd::Frame(_, _)) => {} // stale generation
-            Ok(OwnCmd::SetActive { local, remote, down_message }) => {
-                *active = (local, remote);
+            Ok(OwnCmd::SetActive { local, remote, enrollment, down_message }) => {
+                *active = (local, remote, enrollment);
                 if !local {
                     if let Some(message) = down_message {
                         emit_host_state("disconnected", &message);
@@ -330,7 +384,7 @@ fn run_connected<S: ClientStream>(
                            "endpoint": default_pipe_name(),
                            "pid": welcome.pid}));
     }
-    if (active.0 || active.1) && welcome.version_mismatch {
+    if any_active(*active) && welcome.version_mismatch {
         emit_error(
             "daemon",
             "",
@@ -343,9 +397,9 @@ fn run_connected<S: ClientStream>(
     if active.0 {
         emit_host_state("connected", "自有 daemon");
     }
-    if active.0 || active.1 {
+    if any_active(*active) {
         for cmd in pending_attaches.drain(..) {
-            if host_active(cmd_host(&cmd), active.0, active.1) {
+            if cmd_active(&cmd, *active) {
                 write_frame(&Frame::json(FRAME_CMD, &cmd))?;
             }
         }
@@ -370,7 +424,7 @@ fn run_connected<S: ClientStream>(
         while let Some(cmd) = next.take() {
             match cmd {
                 OwnCmd::Frame(gen, frame) if gen == generation => {
-                    if active.0 || active.1 {
+                    if any_active(*active) {
                         if let Some((s, d)) = coalescer.flush() {
                             write_frame(&input_frame(&s, &d)?)?;
                         }
@@ -381,7 +435,7 @@ fn run_connected<S: ClientStream>(
                     // on reactivation.
                     if frame.kind == FRAME_EVENT {
                         if let Some(event) = frame.decode_json() {
-                            if event_active(&event, active.0, active.1) {
+                            if event_active(&event, *active) {
                                 crate::emit(event);
                             }
                         }
@@ -396,7 +450,7 @@ fn run_connected<S: ClientStream>(
             }
             next = cmd_rx.try_recv().ok();
         }
-        if active.0 || active.1 {
+        if any_active(*active) {
             if let Some((s, d)) = coalescer.flush() {
                 write_frame(&input_frame(&s, &d)?)?;
             }
@@ -412,7 +466,7 @@ fn run_connected<S: ClientStream>(
 fn handle_cmd(
     cmd: OwnCmd,
     coalescer: &mut crate::InputCoalescer,
-    active: &mut (bool, bool),
+    active: &mut Active,
     pending_attaches: &mut Vec<Value>,
     write_frame: &dyn Fn(&Frame) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -426,23 +480,20 @@ fn handle_cmd(
             Ok(())
         }
         OwnCmd::Cmd(cmd) => {
-            if !host_active(cmd_host(&cmd), active.0, active.1)
+            if !cmd_active(&cmd, *active)
                 && cmd["cmd"].as_str() != Some("setRemoteBackend") {
                 match down_action(&cmd) {
                     DownAction::QueueAttach => {
-                        let session = cmd["session"]
-                            .as_str().unwrap_or("").to_string();
-                        let host = cmd_host(&cmd).to_string();
-                        pending_attaches.retain(|c| !(cmd_host(c) == host
-                            && c["session"].as_str() == Some(&session)));
-                        pending_attaches.push(cmd);
+                        queue_replay(pending_attaches, cmd);
                     }
                     DownAction::CancelAttach => {
                         let session = cmd["session"]
                             .as_str().unwrap_or("").to_string();
                         let host = cmd_host(&cmd).to_string();
                         pending_attaches.retain(|c| !(cmd_host(c) == host
-                            && c["session"].as_str() == Some(&session)));
+                            && c["session"].as_str() == Some(&session)
+                            && c["cmd"].as_str()
+                                == Some("openSession")));
                     }
                     _ => {}
                 }
@@ -453,22 +504,30 @@ fn handle_cmd(
             }
             write_frame(&Frame::json(FRAME_CMD, &cmd))
         }
-        OwnCmd::SetActive { local, remote, down_message } => {
+        OwnCmd::SetActive { local, remote, enrollment,
+                            down_message } => {
             let was = *active;
-            *active = (local, remote);
+            *active = (local, remote, enrollment);
             if local && !was.0 {
                 emit_host_state("connected", "自有 daemon");
             }
-            if (local && !was.0) || (remote && !was.1) {
+            if (local && !was.0) || (remote && !was.1)
+                || (enrollment && !was.2) {
                 let mut keep = Vec::new();
                 for cmd in pending_attaches.drain(..) {
-                    if host_active(cmd_host(&cmd), local, remote) {
+                    if cmd_active(&cmd, *active) {
                         write_frame(&Frame::json(FRAME_CMD, &cmd))?;
                     } else { keep.push(cmd); }
                 }
                 *pending_attaches = keep;
-                write_frame(&Frame::json(FRAME_CMD,
-                    &json!({"cmd": "refreshNodes", "host": ""})))?;
+                // Enrollment-only activation does not
+                // resync nodes/overview (both backends
+                // may be official).
+                if (local && !was.0) || (remote && !was.1) {
+                    write_frame(&Frame::json(FRAME_CMD,
+                        &json!({"cmd": "refreshNodes",
+                                "host": ""})))?;
+                }
             }
             if !local && was.0 {
                 let _ = coalescer.flush();
@@ -491,17 +550,18 @@ pub fn own_thread(
     cmd_tx: Sender<OwnCmd>,
     local: bool,
     remote: bool,
+    enrollment: bool,
 ) {
-    let mut active = (local, remote);
+    let mut active = (local, remote, enrollment);
     let mut generation: u64 = 0;
     let mut announced_down = false;
     let mut pending_attaches: Vec<Value> = Vec::new();
     let mut last_spawn: Option<Instant> = None;
     loop {
-        if !active.0 && !active.1 {
+        if !any_active(active) {
             match cmd_rx.recv() {
-                Ok(OwnCmd::SetActive { local, remote, down_message }) => {
-                    active = (local, remote);
+                Ok(OwnCmd::SetActive { local, remote, enrollment, down_message }) => {
+                    active = (local, remote, enrollment);
                     announced_down = false;
                     if !local {
                         if let Some(message) = down_message {
@@ -552,12 +612,12 @@ pub fn own_thread(
         // Retry cadence, still responsive to the gate and
         // to commands that must queue/fail while down.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while (active.0 || active.1) && Instant::now() < deadline {
+        while any_active(active) && Instant::now() < deadline {
             match cmd_rx.recv_timeout(
                 deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(OwnCmd::SetActive { local, remote, down_message }) => {
-                    active = (local, remote);
+                Ok(OwnCmd::SetActive { local, remote, enrollment, down_message }) => {
+                    active = (local, remote, enrollment);
                     announced_down = false;
                     if !local {
                         if let Some(message) = down_message {
@@ -568,18 +628,15 @@ pub fn own_thread(
                 }
                 Ok(OwnCmd::Cmd(cmd)) => match down_action(&cmd) {
                     DownAction::QueueAttach => {
-                        let session = cmd["session"]
-                            .as_str().unwrap_or("").to_string();
-                        pending_attaches.retain(|c| {
-                            c["session"].as_str() != Some(&session)
-                        });
-                        pending_attaches.push(cmd);
+                        queue_replay(&mut pending_attaches, cmd);
                     }
                     DownAction::CancelAttach => {
                         let session = cmd["session"]
                             .as_str().unwrap_or("").to_string();
                         pending_attaches.retain(|c| {
-                            c["session"].as_str() != Some(&session)
+                            !(c["session"].as_str() == Some(&session)
+                              && c["cmd"].as_str()
+                                  == Some("openSession"))
                         });
                     }
                     DownAction::Drop => {}
@@ -647,6 +704,56 @@ mod tests {
         assert_eq!(action("refreshNodes"), DownAction::Drop);
         assert_eq!(action("createChat"), DownAction::Error);
         assert_eq!(action("stopSession"), DownAction::Error);
+        // Enrollment commands queue for replay while the
+        // daemon spawns instead of erroring the click.
+        for name in ["enrollmentStatus", "enrollmentStart",
+                     "enrollmentCancel", "enrollmentConfirm",
+                     "enrollmentPause", "enrollmentSignOut"] {
+            assert_eq!(action(name), DownAction::QueueAttach,
+                       "{name}");
+        }
+    }
+
+    #[test]
+    fn enrollment_gate_filters_events_and_commands() {
+        // Enrollment-only gate (both backends official):
+        // enrollment events/commands pass, local/remote
+        // traffic stays suppressed.
+        let active = (false, false, true);
+        assert!(event_active(
+            &json!({"event": "enrollment", "host": "",
+                    "state": "idle"}), active));
+        assert!(event_active(
+            &json!({"event": "error", "host": "",
+                    "tag": "enrollmentStart"}), active));
+        assert!(!event_active(
+            &json!({"event": "overview", "host": "local"}),
+            active));
+        assert!(!event_active(
+            &json!({"event": "nodes", "host": ""}), active));
+        assert!(cmd_active(
+            &json!({"cmd": "enrollmentStart", "host": ""}),
+            active));
+        assert!(!cmd_active(
+            &json!({"cmd": "createChat", "host": "local"}),
+            active));
+        // Queue replay keeps enrollment order and does
+        // not let an attach dedupe drop them.
+        let mut pending = Vec::new();
+        queue_replay(&mut pending,
+            json!({"cmd": "enrollmentStart", "host": ""}));
+        queue_replay(&mut pending,
+            json!({"cmd": "enrollmentCancel", "host": ""}));
+        queue_replay(&mut pending,
+            json!({"cmd": "openSession", "host": "local",
+                   "session": "s1"}));
+        queue_replay(&mut pending,
+            json!({"cmd": "openSession", "host": "local",
+                   "session": "s1"}));
+        let names: Vec<&str> = pending.iter()
+            .map(|c| c["cmd"].as_str().unwrap()).collect();
+        assert_eq!(names, ["enrollmentStart",
+                           "enrollmentCancel", "openSession"]);
     }
 
     // In-memory duplex (same shape as daemon_runtime tests;
@@ -716,7 +823,7 @@ mod tests {
         // Detached: channel sender clones keep it parked
         // after the assertions; process exit reaps it.
         let _thread = std::thread::spawn(move || {
-            let mut active = (true, false);
+            let mut active = (true, false, false);
             run_connected(client, &rx, &thread_tx, 1,
                           &mut pending, &mut active)
         });
@@ -758,11 +865,11 @@ mod tests {
         assert_eq!(resize.decode_json().unwrap()["cmd"], "resize");
         // Deactivate: commands drop, no shutdown frame;
         // reactivate: refreshNodes resync goes out.
-        tx.send(OwnCmd::SetActive { local: false, remote: false, down_message: None })
+        tx.send(OwnCmd::SetActive { local: false, remote: false, enrollment: false, down_message: None })
             .unwrap();
         tx.send(OwnCmd::Cmd(json!({
             "cmd": "createShell", "host": "local"}))).unwrap();
-        tx.send(OwnCmd::SetActive { local: true, remote: false, down_message: None })
+        tx.send(OwnCmd::SetActive { local: true, remote: false, enrollment: false, down_message: None })
             .unwrap();
         let resync = Frame::read(&mut daemon).unwrap();
         assert_eq!(resync.kind, FRAME_CMD);
@@ -778,7 +885,7 @@ mod tests {
         let thread_tx = tx.clone();
         let thread = std::thread::spawn(move || {
             let mut pending = Vec::new();
-            let mut active = (true, false);
+            let mut active = (true, false, false);
             run_connected(client, &rx, &thread_tx, 1,
                           &mut pending, &mut active)
         });

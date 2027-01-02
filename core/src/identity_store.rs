@@ -960,6 +960,26 @@ impl IdentityStore {
         credential_value: &str,
         activated: bool,
     ) -> IdentityStoreResult<CredentialRef> {
+        self.store_enrollment_paused(
+            origin, approved, credential_value, activated, false)
+    }
+
+    /// [`Self::store_enrollment`] with the initial paused
+    /// flag chosen by the caller. The enrollment driver
+    /// persists `paused = true` while the account
+    /// confirmation is outstanding (02 §3.2 step 5), so the
+    /// relay host loop cannot come online before the user
+    /// confirms the account; confirmation clears it via
+    /// [`Self::set_enrollment_paused`]. One atomic write:
+    /// there is no window where the record exists unpaused.
+    pub fn store_enrollment_paused(
+        &mut self,
+        origin: &Origin,
+        approved: &ApprovedEnrollment,
+        credential_value: &str,
+        activated: bool,
+        paused: bool,
+    ) -> IdentityStoreResult<CredentialRef> {
         if !valid_credential_format(credential_value) {
             return Err(IdentityStoreError::InvalidCredential);
         }
@@ -998,7 +1018,7 @@ impl IdentityStore {
             fingerprint,
             activated,
             claim_expires_at: approved.claim_expires_at.clone(),
-            paused: false,
+            paused,
         };
         let credential = StoredCredential {
             origin: origin.clone(),
@@ -2511,7 +2531,15 @@ mod tests {
             reopened.host_identity().unwrap().fingerprint
         );
 
+        // Paused-at-store (account confirmation pending):
+        // the record lands paused in the same write.
         let mut reopened = reopened;
+        reopened
+            .store_enrollment_paused(
+                &origin, &approved(), &test_credential(), false, true)
+            .unwrap();
+        let view = reopened.enrollment().unwrap();
+        assert!(view.paused && !view.activated);
         assert!(reopened.delete_enrollment().unwrap());
         assert!(!reopened.delete_enrollment().unwrap());
         assert!(reopened.enrollment().is_none());

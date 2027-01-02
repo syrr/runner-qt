@@ -17,6 +17,17 @@
 //! nodes still delegate through the official pipe until the
 //! companion host/client driver lands; switching backend
 //! never stops either daemon or its sessions.
+//!
+//! Own enrollment (P1): the own daemon can register its
+//! own identity with the hub (device-code flow,
+//! own_host.rs) when the user explicitly starts it in
+//! Settings -> 账户. The GUI process still holds no
+//! credential: `enrollment*` commands route to the own
+//! daemon (connect-or-spawn, independent of both backend
+//! settings) and `enrollment` events carry only the user
+//! code / verification URL / account metadata. Nothing
+//! enrolls automatically; companion host stays default
+//! off.
 #[allow(dead_code)]
 pub mod daemon;
 #[allow(dead_code)]
@@ -163,6 +174,12 @@ struct Core {
     pending_events: std::collections::VecDeque<Value>,
     local_tx: Option<std::sync::mpsc::Sender<local::LocalCmd>>,
     own_tx: Option<std::sync::mpsc::Sender<own_client::OwnCmd>>,
+    /// An enrollment command was sent this GUI session:
+    /// the own-daemon pipe stays connected for
+    /// `enrollment` events even when both backends are
+    /// official. Set only by an explicit enrollment
+    /// command (Settings account page), never at startup.
+    enrollment_active: bool,
 }
 
 static CORE: OnceLock<Mutex<Core>> = OnceLock::new();
@@ -174,6 +191,7 @@ fn core() -> &'static Mutex<Core> {
         pending_events: std::collections::VecDeque::new(),
         local_tx: None,
         own_tx: None,
+        enrollment_active: false,
     }))
 }
 
@@ -182,7 +200,27 @@ pub fn with_state<R>(f: impl FnOnce(&mut state::State) -> R) -> R {
     f(&mut guard.state)
 }
 
+/// Enrollment states after which the enrollment gate
+/// can close: nothing is in flight, so the own-daemon
+/// pipe need not stay up (and a later explicit daemon
+/// stop must not be undone by respawn). Enrolled but
+/// unactivated+unpaused stays open: the first relay
+/// welcome (activated) is still coming. Any later
+/// enrollment command reopens the gate.
+fn enrollment_gate_terminal(event: &Value) -> bool {
+    if event["event"].as_str() != Some("enrollment") {
+        return false;
+    }
+    match event["state"].as_str().unwrap_or("") {
+        "idle" | "error" => true,
+        "enrolled" => event["activated"].as_bool().unwrap_or(false)
+            || event["paused"].as_bool().unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub fn emit(event: Value) {
+    let close_enrollment_gate = enrollment_gate_terminal(&event);
     let cb = {
         let mut guard = core().lock().unwrap();
         match guard.callback {
@@ -201,6 +239,15 @@ pub fn emit(event: Value) {
         let f: extern "C" fn(*const c_char, *mut c_void) =
             unsafe { std::mem::transmute(func) };
         f(text.as_ptr(), ctx as *mut c_void);
+    }
+    if close_enrollment_gate {
+        let was_active = {
+            let mut guard = core().lock().unwrap();
+            std::mem::replace(&mut guard.enrollment_active, false)
+        };
+        if was_active {
+            sync_backend_gate();
+        }
     }
 }
 
@@ -237,9 +284,10 @@ fn ensure_own() {
         let local = guard.state.backend == state::Backend::Own
             && guard.state.local_enabled;
         let remote = guard.state.remote_backend == state::Backend::Own;
-        (tx, rx, (local, remote))
+        (tx, rx, (local, remote, guard.enrollment_active))
     };
-    std::thread::spawn(move || own_client::own_thread(rx, tx, active.0, active.1));
+    std::thread::spawn(move ||
+        own_client::own_thread(rx, tx, active.0, active.1, active.2));
 }
 
 /// Pure routing decision for one rq command: which backend
@@ -266,6 +314,13 @@ pub(crate) fn route_command(backend: state::Backend,
                             cmd: &Value) -> Route {
     if matches!(cmd["cmd"].as_str(), Some("setCompanion")) {
         return Route::Local;
+    }
+    // Enrollment always goes to the own daemon (it owns
+    // the identity store), whatever the backend settings.
+    if daemon_runtime::is_enrollment_cmd(
+        cmd["cmd"].as_str().unwrap_or(""))
+    {
+        return Route::Own;
     }
     match cmd["cmd"].as_str().unwrap_or("") {
         "refreshNodes" => {
@@ -307,9 +362,12 @@ fn send_own(cmd: Value) {
 fn sync_backend_gate() {
     let (backend, remote_backend, local_enabled) =
         with_state(|s| (s.backend, s.remote_backend, s.local_enabled));
+    let enrollment_active =
+        core().lock().unwrap().enrollment_active;
     ensure_local();
     if backend == state::Backend::Own
-        || remote_backend == state::Backend::Own {
+        || remote_backend == state::Backend::Own
+        || enrollment_active {
         ensure_own();
     }
     let local_tx = { core().lock().unwrap().local_tx.clone() };
@@ -329,8 +387,24 @@ fn sync_backend_gate() {
             None
         };
         let _ = tx.send(own_client::OwnCmd::SetActive {
-            local: local_active, remote: remote_active, down_message });
+            local: local_active, remote: remote_active,
+            enrollment: enrollment_active, down_message });
     }
+}
+
+/// Send one enrollment command to the own daemon,
+/// activating the enrollment gate first (connect-or-
+/// spawn even when both backends are official). The
+/// command queues in own_client while the daemon
+/// starts, so a Start click during spawn is not lost.
+fn send_enrollment(cmd: Value) {
+    {
+        let mut guard = core().lock().unwrap();
+        guard.enrollment_active = true;
+    }
+    ensure_own();
+    sync_backend_gate();
+    send_own(cmd);
 }
 
 fn send_local(cmd: Value) {
@@ -467,11 +541,18 @@ pub extern "C" fn rq_init(
 /// setBackend{backend:"official"|"own"} |
 /// setCompanion{enabled,direct} (own companion host,
 /// persisted here, read by the own daemon at start) |
-/// setLocalPalette{palette}
+/// setLocalPalette{palette} |
+/// enrollmentStatus | enrollmentStart{origin?} |
+/// enrollmentCancel | enrollmentConfirm{accept} |
+/// enrollmentPause{paused} | enrollmentSignOut
+/// (own identity registration in the own daemon;
+/// state arrives as `enrollment` events, never with
+/// device code/credential)
 /// Host "local" is the 本机 node; any other host is a delegate
 /// computer id from the nodes event. Legacy companion commands
-/// (enroll / setDelegateEnabled / setDirectEnabled /
-/// setManualEndpoint) are refused explicitly.
+/// (setDelegateEnabled / setDirectEnabled /
+/// setManualEndpoint) are refused explicitly; legacy
+/// `enroll` aliases enrollmentStart.
 #[no_mangle]
 pub extern "C" fn rq_command(json_ptr: *const c_char) {
     if json_ptr.is_null() { return; }
@@ -551,12 +632,21 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             });
             emit_settings();
         }
-        "enroll" | "setDelegateEnabled" | "setDirectEnabled"
+        "enroll" => {
+            // Legacy alias for enrollmentStart.
+            send_enrollment(json!({"cmd": "enrollmentStart",
+                                   "host": ""}));
+        }
+        name if daemon_runtime::is_enrollment_cmd(name) => {
+            send_enrollment(cmd.clone());
+        }
+        "setDelegateEnabled" | "setDirectEnabled"
         | "setManualEndpoint" => {
-            // Companion mode is gone: no second identity to
-            // register, no delegate toggle to flip, no direct
-            // endpoints of our own. Account/route management
-            // lives in the official Runner.
+            // No delegate toggle / direct endpoints of
+            // our own to flip here; delegate account and
+            // route management lives in the official
+            // Runner. (Own enrollment is separate:
+            // enrollment* above.)
             emit(json!({"event":"error","host":host,
                         "tag":"command","code":"delegateOnly",
                         "message":"RunnerQt 已委托本机 Runner 连接远程节点，账户与连接方式请在官方 Runner 中管理"}));
@@ -687,6 +777,49 @@ mod route_tests {
                    Route::Both);
         assert_eq!(route_command(Backend::Own, Backend::Own,
             &json!({"cmd":"refreshNodes","host":""})), Route::Own);
+    }
+
+    #[test]
+    fn enrollment_always_routes_own() {
+        // The own daemon owns the identity store, so
+        // enrollment commands go there even when both
+        // backends are official (default).
+        for name in ["enrollmentStatus", "enrollmentStart",
+                     "enrollmentCancel", "enrollmentConfirm",
+                     "enrollmentPause", "enrollmentSignOut"] {
+            for backend in [Backend::Official, Backend::Own] {
+                assert_eq!(
+                    route_command(backend, backend, &json!(
+                        {"cmd": name, "host": ""})),
+                    Route::Own, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn enrollment_gate_closes_on_terminal_states() {
+        let ev = |state: &str| json!({
+            "event": "enrollment", "state": state});
+        assert!(enrollment_gate_terminal(&ev("idle")));
+        assert!(enrollment_gate_terminal(&ev("error")));
+        for state in ["starting", "awaitingApproval",
+                      "confirmingAccount", "signingOut"] {
+            assert!(!enrollment_gate_terminal(&ev(state)),
+                    "{state}");
+        }
+        // Enrolled awaiting first relay activation keeps
+        // the gate; activated or paused closes it.
+        assert!(!enrollment_gate_terminal(&json!({
+            "event": "enrollment", "state": "enrolled",
+            "activated": false, "paused": false})));
+        assert!(enrollment_gate_terminal(&json!({
+            "event": "enrollment", "state": "enrolled",
+            "activated": true, "paused": false})));
+        assert!(enrollment_gate_terminal(&json!({
+            "event": "enrollment", "state": "enrolled",
+            "activated": false, "paused": true})));
+        assert!(!enrollment_gate_terminal(
+            &json!({"event": "overview", "state": "idle"})));
     }
 
     #[test]

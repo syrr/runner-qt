@@ -358,6 +358,31 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         }
         refreshDirectTable();
         refreshSessionUi();
+    } else if (type == "enrollment") {
+        // Own identity registration state from the own
+        // daemon (user code / verification URL / account
+        // metadata only -- never device code/credential).
+        QString prev = enrollment_["state"].toString();
+        enrollment_ = ev;
+        if (refreshEnrollmentUi_) refreshEnrollmentUi_();
+        QString state = ev["state"].toString();
+        // Surface transitions that need the user even
+        // when Settings is closed (polling continues in
+        // the daemon while the GUI is elsewhere).
+        if (state != prev && isVisible()) {
+            if (state == "confirmingAccount")
+                showToast("自有身份注册：网页已批准，"
+                          "请在设置 → 账户确认账号");
+            else if (state == "enrolled" &&
+                     prev == "confirmingAccount")
+                showToast("自有身份已注册");
+            else if (state == "idle" &&
+                     (prev == "awaitingApproval" ||
+                      prev == "starting") &&
+                     !ev["error"].toString().isEmpty())
+                showError("自有身份注册失败：" +
+                          ev["error"].toString());
+        }
     } else if (type == "nodes") {
         localEnabled_ = ev["localEnabled"].toBool(true);
         accountUser_ = ev["username"].toString();

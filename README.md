@@ -399,9 +399,15 @@ Working (pending device verification on Windows):
   unarchive action, so remote nodes don't offer it. Shells never
   offer fork/restart; mission members don't offer archive
   (that is crew editing).
-- Delegate-only (companion mode removed 2026-12-29): RunnerQt
-  holds no account credential, enrollment, presence or pairing
-  keys of its own, so it never appears as a second device.
+- Delegate by default (companion mode removed 2026-12-29):
+  the GUI holds no account credential of its own. The own
+  daemon can enroll its own identity with the hub when
+  explicitly started in Settings -> 账户 -> 自有身份注册
+  (device-code flow: user code + browser approval + account
+  confirmation; default not enrolled, companion host
+  default off, credential only in the daemon identity
+  store). Enrolling adds this machine to the account as a
+  second computer, separate from the official Runner login.
   The 本机 node and all remote nodes ride the local runnerd
   over its named pipe as client "runner-qt" (never "app").
   runnerd management (2026-12-31): the pipe is probed first
@@ -683,7 +689,8 @@ tarball).
 - Empty state: centered "+ 打开会话" with shortcut hints.
   Split, command palette, host switcher and notifications are
   shortcut-only (no visible UI). No statusbar, no enrollment
-  gate: the window opens directly (delegate-only).
+  gate: the window opens directly; enrollment is an explicit
+  Settings action, never automatic.
 - Custom agents/terminals are defined in Settings （无边框，
   Runner-style nav): agents carry name/runtime/command/args/working
   dir/model (command/args go through a host role, since StartChat
