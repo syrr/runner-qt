@@ -398,6 +398,14 @@ void MainWindow::onEvent(const QJsonObject &ev) {
     } else if (type == "pairingPin") {
         pairingPin_ = ev;
         if (refreshPairingPinUi_) refreshPairingPinUi_();
+    } else if (type == "closeGui") {
+        // Tray 退出 (boss 2027-01-02): daemon asks the
+        // GUI to close; daemon/sessions keep running on
+        // 保持后台运行, daemon shutdown follows on
+        // 完全退出. close() saves layout; quit() covers
+        // a modal Settings dialog keeping us alive.
+        close();
+        QCoreApplication::quit();
     } else if (type == "nodes") {
         localEnabled_ = ev["localEnabled"].toBool(true);
         accountUser_ = ev["username"].toString();

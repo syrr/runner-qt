@@ -10,11 +10,15 @@
 //! dependency. Menu is deliberately three things only:
 //! status line, 打开主界面 (launch this exe without
 //! `--daemon`; the GUI single-instance guard wakes an
-//! already-open window), and 停止 daemon (MessageBox
-//! confirmation first -- stopping kills every own
-//! session, same semantics as Settings stop /
-//! `--daemon-stop`). Closing the GUI still leaves the
-//! daemon running, unchanged.
+//! already-open window), and 退出 (boss 2027-01-02:
+//! confirmation dialog with 保持后台运行 / 完全退出 /
+//! 取消; 完全退出 closes the GUI via a `closeGui`
+//! broadcast, then stops the daemon through the same
+//! shutdown command as Settings stop / `--daemon-stop`,
+//! ending every own session). The earlier standalone
+//! 停止 daemon item merged into 完全退出 -- same
+//! shutdown, one less duplicate entry. Closing the GUI
+//! still leaves the daemon running, unchanged.
 //!
 //! Duplicate icons: the icon is registered with a fixed
 //! GUID, so a second daemon process (which is about to
@@ -33,15 +37,61 @@ pub fn status_text(sessions: usize) -> String {
     format!("RunnerQt daemon 运行中 · 运行中会话 {sessions}")
 }
 
+/// 退出 confirmation choice. Pure mapping from dialog
+/// button id, unit-tested; the Win32 dialog is a thin
+/// shell over this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitChoice {
+    /// Close the GUI only; daemon + tray keep running.
+    KeepBackground,
+    /// Close the GUI and stop the daemon (ends every
+    /// own session).
+    FullExit,
+    /// Do nothing.
+    Cancel,
+}
+
+pub const EXIT_BTN_KEEP: usize = 1001;
+pub const EXIT_BTN_FULL: usize = 1002;
+/// IDCANCEL: Esc / dialog close button.
+pub const EXIT_BTN_CANCEL: usize = 2;
+
+impl ExitChoice {
+    pub fn from_button_id(id: usize) -> ExitChoice {
+        match id {
+            EXIT_BTN_KEEP => ExitChoice::KeepBackground,
+            EXIT_BTN_FULL => ExitChoice::FullExit,
+            _ => ExitChoice::Cancel,
+        }
+    }
+}
+
+/// 退出 dialog body. Must state the session cost of
+/// 完全退出 with the live running count. Pure.
+pub fn exit_dialog_text(sessions: usize) -> String {
+    format!(
+        "退出 RunnerQt？\n\n\
+         保持后台运行：关闭主界面，daemon 与全部会话继续运行。\n\
+         完全退出：关闭主界面并停止 daemon，将结束全部自有会话（当前运行中 {sessions} 个）。"
+    )
+}
+
 #[cfg(windows)]
 mod win {
-    use super::status_text;
+    use super::{
+        exit_dialog_text, status_text, ExitChoice,
+        EXIT_BTN_CANCEL, EXIT_BTN_FULL, EXIT_BTN_KEEP,
+    };
     use crate::daemon_runtime::Runtime;
     use serde_json::json;
     use std::sync::Arc;
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetDeviceCaps, GetStockObject, DEFAULT_GUI_FONT,
+        LOGPIXELSX,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
@@ -53,22 +103,26 @@ mod win {
         AppendMenuW, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, KillTimer, LoadIconW, MessageBoxW,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, KillTimer,
+        LoadIconW, PostMessageW, RegisterClassW,
+        RegisterWindowMessageW, SendMessageW, SetFocus,
         SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-        HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, IDYES,
-        MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+        TrackPopupMenu, TranslateMessage, BS_DEFPUSHBUTTON,
+        BS_PUSHBUTTON, GWLP_USERDATA, HICON, HMENU,
+        HWND_MESSAGE, IDI_APPLICATION, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
+        SM_CYSCREEN, SS_LEFT, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
         WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSW,
+        WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+        WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
     const TIMER_ID: usize = 1;
     const MENU_OPEN: usize = 1;
-    const MENU_STOP: usize = 2;
+    const MENU_EXIT: usize = 2;
     /// Fixed icon GUID: second NIM_ADD with the same GUID
     /// fails, which is the duplicate-icon guard.
     const ICON_GUID: GUID = GUID::from_u128(
@@ -163,19 +217,204 @@ mod win {
         }
     }
 
-    fn confirm_stop(hwnd: HWND, sessions: usize) -> bool {
-        let text = wide(&format!(
-            "停止 daemon 将结束全部自有会话（当前运行中 {sessions} 个），确定？"
-        ));
-        let caption = wide("RunnerQt daemon");
-        unsafe {
-            MessageBoxW(
-                hwnd,
-                text.as_ptr(),
-                caption.as_ptr(),
-                MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND,
-            ) == IDYES
+    /// 退出 confirmation: native dialog window with the
+    /// exact three choices (MessageBox cannot label its
+    /// buttons). Modal message loop on the tray thread;
+    /// default button is the safe 保持后台运行.
+    struct ExitDialogState {
+        choice: ExitChoice,
+    }
+
+    unsafe extern "system" fn exit_dlg_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+            as *mut ExitDialogState;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam & 0xffff) as usize;
+                if !state_ptr.is_null() {
+                    (*state_ptr).choice =
+                        ExitChoice::from_button_id(id);
+                }
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_CLOSE => {
+                if !state_ptr.is_null() {
+                    (*state_ptr).choice = ExitChoice::Cancel;
+                }
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+
+    fn confirm_exit(sessions: usize) -> ExitChoice {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("RunnerQtExitDialog");
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(exit_dlg_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: instance,
+                hIcon: 0,
+                hCursor: 0,
+                hbrBackground: 0,
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&class);
+            // Scale from the primary display DPI; the
+            // dialog is small and text-led.
+            let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(0);
+            let dpi = if hdc != 0 {
+                let d = GetDeviceCaps(hdc, LOGPIXELSX);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(0, hdc);
+                if d > 0 { d } else { 96 }
+            } else {
+                96
+            };
+            let s = |v: i32| v * dpi / 96;
+            let (w, h) = (s(460), s(190));
+            let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+            let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+            let title = wide("退出 RunnerQt");
+            let hwnd = CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                x,
+                y,
+                w,
+                h,
+                0,
+                0,
+                instance,
+                std::ptr::null(),
+            );
+            if hwnd == 0 {
+                return ExitChoice::Cancel;
+            }
+            let state = Box::new(ExitDialogState {
+                choice: ExitChoice::Cancel,
+            });
+            let state_ptr = Box::into_raw(state);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                state_ptr as isize,
+            );
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            let mut add = |class: &str,
+                           text: &str,
+                           style: u32,
+                           id: usize,
+                           cx: i32,
+                           cy: i32,
+                           cw: i32,
+                           ch: i32|
+             -> HWND {
+                let cls = wide(class);
+                let txt = wide(text);
+                let child = CreateWindowExW(
+                    0,
+                    cls.as_ptr(),
+                    txt.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | style,
+                    s(cx),
+                    s(cy),
+                    s(cw),
+                    s(ch),
+                    hwnd,
+                    id as _,
+                    instance,
+                    std::ptr::null(),
+                );
+                if child != 0 {
+                    SendMessageW(
+                        child,
+                        WM_SETFONT,
+                        font as WPARAM,
+                        1,
+                    );
+                }
+                child
+            };
+            add(
+                "STATIC",
+                &exit_dialog_text(sessions),
+                SS_LEFT,
+                0,
+                16,
+                14,
+                428,
+                96,
+            );
+            let keep = add(
+                "BUTTON",
+                "保持后台运行",
+                BS_DEFPUSHBUTTON | WS_TABSTOP,
+                EXIT_BTN_KEEP,
+                16,
+                122,
+                128,
+                30,
+            );
+            add(
+                "BUTTON",
+                "完全退出",
+                BS_PUSHBUTTON | WS_TABSTOP,
+                EXIT_BTN_FULL,
+                156,
+                122,
+                128,
+                30,
+            );
+            add(
+                "BUTTON",
+                "取消",
+                BS_PUSHBUTTON | WS_TABSTOP,
+                EXIT_BTN_CANCEL,
+                296,
+                122,
+                128,
+                30,
+            );
+            SetForegroundWindow(hwnd);
+            if keep != 0 {
+                SetFocus(keep);
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let choice = (*state_ptr).choice;
+            drop(Box::from_raw(state_ptr));
+            choice
+        }
+    }
+
+    /// Close the GUI window(s) via pipe broadcast; the
+    /// GUI's onEvent handles `closeGui`. External
+    /// (paired-device) peers never see broadcasts.
+    fn close_gui(state: &TrayState) {
+        state.runtime.broadcast_event(json!({
+            "event": "closeGui",
+            "host": "local",
+        }));
     }
 
     fn show_menu(hwnd: HWND, state: &TrayState) {
@@ -195,8 +434,9 @@ mod win {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let open = wide("打开主界面");
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
-            let stop = wide("停止 daemon（结束自有会话）");
-            AppendMenuW(menu, MF_STRING, MENU_STOP, stop.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let exit = wide("退出…");
+            AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             // Required so the menu dismisses on click-away.
@@ -214,21 +454,37 @@ mod win {
             DestroyMenu(menu);
             match cmd as usize {
                 MENU_OPEN => open_gui(),
-                MENU_STOP => {
-                    if confirm_stop(
-                        hwnd,
+                MENU_EXIT => {
+                    match confirm_exit(
                         state.runtime.running_session_count(),
                     ) {
-                        // Same shutdown command as Settings
-                        // stop / --daemon-stop: snapshot,
-                        // kill sessions, stop flag. The
-                        // serve loop then returns and
-                        // run_daemon_with removes the icon.
-                        state.runtime.handle_command(
-                            None,
-                            &json!({"cmd": "shutdown",
-                                    "host": "local"}),
-                        );
+                        ExitChoice::KeepBackground => {
+                            // GUI closes; daemon, tray and
+                            // sessions keep running.
+                            close_gui(state);
+                        }
+                        ExitChoice::FullExit => {
+                            // Close GUI first so it cannot
+                            // relaunch the daemon on
+                            // disconnect, give it a moment
+                            // to exit, then the same
+                            // shutdown command as Settings
+                            // stop / --daemon-stop: snapshot,
+                            // kill sessions, stop flag. The
+                            // serve loop then returns and
+                            // run_daemon_with removes the
+                            // icon.
+                            close_gui(state);
+                            std::thread::sleep(
+                                std::time::Duration::from_millis(300),
+                            );
+                            state.runtime.handle_command(
+                                None,
+                                &json!({"cmd": "shutdown",
+                                        "host": "local"}),
+                            );
+                        }
+                        ExitChoice::Cancel => {}
                     }
                 }
                 _ => {}
@@ -447,7 +703,10 @@ pub fn spawn(_runtime: Arc<Runtime>) -> TrayHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::status_text;
+    use super::{
+        exit_dialog_text, status_text, ExitChoice,
+        EXIT_BTN_CANCEL, EXIT_BTN_FULL, EXIT_BTN_KEEP,
+    };
 
     #[test]
     fn status_text_reports_session_count() {
@@ -459,5 +718,39 @@ mod tests {
             status_text(3),
             "RunnerQt daemon 运行中 · 运行中会话 3"
         );
+    }
+
+    #[test]
+    fn exit_choice_maps_buttons_and_defaults_cancel() {
+        assert_eq!(
+            ExitChoice::from_button_id(EXIT_BTN_KEEP),
+            ExitChoice::KeepBackground
+        );
+        assert_eq!(
+            ExitChoice::from_button_id(EXIT_BTN_FULL),
+            ExitChoice::FullExit
+        );
+        assert_eq!(
+            ExitChoice::from_button_id(EXIT_BTN_CANCEL),
+            ExitChoice::Cancel
+        );
+        // Esc / close / unknown ids never exit anything.
+        assert_eq!(
+            ExitChoice::from_button_id(0),
+            ExitChoice::Cancel
+        );
+        assert_eq!(
+            ExitChoice::from_button_id(9999),
+            ExitChoice::Cancel
+        );
+    }
+
+    #[test]
+    fn exit_dialog_text_states_session_cost() {
+        let text = exit_dialog_text(2);
+        assert!(text.contains("保持后台运行"));
+        assert!(text.contains("完全退出"));
+        assert!(text.contains("结束全部自有会话"));
+        assert!(text.contains("运行中 2 个"));
     }
 }
