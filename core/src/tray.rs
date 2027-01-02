@@ -99,7 +99,6 @@ mod win {
         NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
-    use windows_sys::Win32::UI::Controls::SS_LEFT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW,
@@ -357,7 +356,7 @@ mod win {
             add(
                 "STATIC",
                 &exit_dialog_text(sessions),
-                SS_LEFT as u32,
+                0, // SS_LEFT
                 0,
                 16,
                 14,
