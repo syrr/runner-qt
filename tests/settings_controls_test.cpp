@@ -198,7 +198,7 @@ int main(int argc, char **argv) {
             {buttons[5], buttons[6], buttons[7],
              buttons[8]}));
         // Tall enough that the outer frame must scroll.
-        for (int i = 0; i < 20; ++i)
+        for (int i = 0; i < 40; ++i)
             pageLayout->addWidget(settings_layout::wrapLabel(
                 "说明文字说明文字说明文字说明文字说明文字"
                 "说明文字说明文字说明文字说明文字", page));
