@@ -274,14 +274,22 @@ impl fmt::Display for ClientError {
                 write!(f, "host {fp} is not paired")
             }
             ClientError::NoCredential => {
-                write!(f, "no enrollment credential in store")
+                // Fresh machine in builtin mode before
+                // enrollment (boss, second machine
+                // 2027-01-02): guidance, not raw English.
+                write!(
+                    f,
+                    "尚未注册自有身份，远程节点不可用；\
+                     本机不受影响。请到设置 → 账户 → \
+                     开始注册，注册并激活后即可看到远程节点"
+                )
             }
             ClientError::NotActivated => {
                 write!(
                     f,
-                    "自有身份已注册但未激活：启用 companion \
-                     host 并重启自有 daemon，完成首次 relay \
-                     连接后再查远程节点"
+                    "自有身份已注册但未激活：等待首次 relay \
+                     连接激活后再查远程节点；长时间未激活\
+                     请在设置 → 账户注销后重新注册"
                 )
             }
             ClientError::DirectoryUnauthorized(detail) => {
@@ -289,9 +297,8 @@ impl fmt::Display for ClientError {
                     f,
                     "hub 拒绝账号目录查询 ListAccountHosts\
                      （HTTP 401）：自有身份凭据未激活或已失效。\
-                     先启用 companion host 并重启自有 daemon \
-                     完成首次 relay 连接；仍失败请在设置 → \
-                     账户注销后重新注册。（{}）",
+                     请在设置 → 账户确认注册状态；仍失败\
+                     请注销后重新注册。（{}）",
                     hub::redact(detail)
                 )
             }
@@ -5407,10 +5414,17 @@ mod tests {
         assert_eq!(unauthorized.code(), "unauthenticated");
         let text = unauthorized.to_string();
         assert!(text.contains("ListAccountHosts"), "{text}");
-        assert!(text.contains("重启自有 daemon"), "{text}");
+        assert!(text.contains("重新注册"), "{text}");
         assert!(ClientError::NotActivated
             .to_string()
             .contains("未激活"));
+        // Fresh machine, builtin mode, never enrolled:
+        // Chinese guidance naming the next step, no raw
+        // English (boss second machine 2027-01-02).
+        let no_cred = ClientError::NoCredential.to_string();
+        assert!(no_cred.contains("开始注册"), "{no_cred}");
+        assert!(no_cred.contains("本机不受影响"), "{no_cred}");
+        assert!(!no_cred.contains("credential"), "{no_cred}");
         // Representative error prefers the parking verdict.
         let err = representative_error(vec![
             (RouteKind::Lan, ClientError::Timeout("lan")),
