@@ -192,7 +192,8 @@ fn pathext_list(pathext: Option<&str>) -> Vec<String> {
     let raw = pathext
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_PATHEXT);
-    raw.split(';')
+    let mut exts: Vec<String> = raw
+        .split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
@@ -206,7 +207,16 @@ fn pathext_list(pathext: Option<&str>) -> Vec<String> {
                 format!(".{s}")
             }
         })
-        .collect()
+        .collect();
+    // .ps1 is absent from the default PATHEXT, yet pi's
+    // Windows shim may be pi.ps1 (beside an extensionless
+    // shell shim). Append it last so PATHEXT order still
+    // wins (.cmd before .ps1 by default) while a ps1-only
+    // install still resolves and gets the powershell wrap.
+    if !exts.iter().any(|e| e == ".ps1") {
+        exts.push(".ps1".to_string());
+    }
+    exts
 }
 
 /// Resolve a preset `program` to the file CreateProcess
@@ -215,15 +225,20 @@ fn pathext_list(pathext: Option<&str>) -> Vec<String> {
 /// off Windows.
 ///
 /// Rules: a program containing a path separator is tried
-/// as-is, then with each PATHEXT suffix appended when it
-/// has no extension. A bare name is searched per PATH
-/// directory in order (quoted entries unquoted, empty
-/// entries skipped -- the current directory is deliberately
-/// *not* searched); within a directory the exact name wins
-/// first, then `name + ext` in PATHEXT order, which is how
-/// a `pi.cmd` shim is found for program `pi`. Returns
-/// `None` when nothing matches; the caller reports
-/// not-found instead of letting CreateProcess guess.
+/// as-is when it has an extension; extensionless, each
+/// PATHEXT suffix (plus `.ps1` last) is tried before the
+/// exact file. A bare name is searched per PATH directory
+/// in order (quoted entries unquoted, empty entries
+/// skipped -- the current directory is deliberately *not*
+/// searched). An extensionless exact file never beats a
+/// `name + ext` candidate: npm-style shim dirs hold `pi`
+/// (a shell script CreateProcess rejects, os error 193)
+/// beside `pi.cmd` / `pi.ps1`, and真机 2027-01-02 the
+/// exact `...\bin\pi` won and pi failed to start. The
+/// exact extensionless file is only a last-resort fallback
+/// after every directory. Returns `None` when nothing
+/// matches; the caller reports not-found instead of
+/// letting CreateProcess guess.
 pub fn resolve_program(
     program: &str,
     path_var: Option<&str>,
@@ -235,23 +250,26 @@ pub fn resolve_program(
         return None;
     }
     let exts = pathext_list(pathext_var);
+    // Extension-bearing name: exact file only.
+    // Extensionless: `base + ext` candidates only here;
+    // the exact file is handled by the caller as fallback
+    // so it cannot shadow a runnable .cmd/.ps1 shim.
     let try_candidate = |base: &str| -> Option<String> {
-        if exists(base) {
-            return Some(base.to_string());
+        if has_extension(base) {
+            return exists(base).then(|| base.to_string());
         }
-        if !has_extension(base) {
-            for ext in &exts {
-                let candidate = format!("{base}{ext}");
-                if exists(&candidate) {
-                    return Some(candidate);
-                }
+        for ext in &exts {
+            let candidate = format!("{base}{ext}");
+            if exists(&candidate) {
+                return Some(candidate);
             }
         }
         None
     };
     if has_path_separator(program) {
-        return try_candidate(program);
+        return try_candidate(program).or_else(|| exists(program).then(|| program.to_string()));
     }
+    let mut exact_fallback: Option<String> = None;
     for dir in path_var.unwrap_or_default().split(';') {
         let dir = dir.trim().trim_matches('"');
         if dir.is_empty() {
@@ -265,8 +283,11 @@ pub fn resolve_program(
         if let Some(found) = try_candidate(&base) {
             return Some(found);
         }
+        if exact_fallback.is_none() && exists(&base) {
+            exact_fallback = Some(base);
+        }
     }
-    None
+    exact_fallback
 }
 
 /// `launch` with `program` replaced by its resolved path,
@@ -1383,6 +1404,50 @@ mod tests {
         assert_eq!(resolve_program("nope", Some(r"C:\npm"), None, exists), None);
         assert_eq!(resolve_program("pi", None, None, exists), None);
         assert_eq!(resolve_program("  ", Some(r"C:\npm"), None, exists), None);
+    }
+
+    #[test]
+    fn resolve_extensionless_shim_never_shadows_cmd_or_ps1() {
+        // 真机 2027-01-02: pi's bin dir holds extensionless
+        // `pi` (shell shim) beside pi.cmd/pi.ps1; resolving
+        // the exact file made CreateProcess fail os 193.
+        let trio = [r"C:\bin\pi", r"C:\bin\pi.cmd", r"C:\bin\pi.ps1"];
+        let exists = |c: &str| trio.contains(&c);
+        // Default PATHEXT: .cmd wins over appended .ps1.
+        assert_eq!(
+            resolve_program("pi", Some(r"C:\bin"), None, exists).as_deref(),
+            Some(r"C:\bin\pi.cmd")
+        );
+        // PATHEXT listing .PS1 first is honoured.
+        assert_eq!(
+            resolve_program("pi", Some(r"C:\bin"), Some(".PS1;.CMD"), exists).as_deref(),
+            Some(r"C:\bin\pi.ps1")
+        );
+        // ps1-only beside the shell shim, default PATHEXT
+        // (no .PS1): still resolves to the wrapped ps1.
+        let ps1_only = [r"C:\bin\pi", r"C:\bin\pi.ps1"];
+        assert_eq!(
+            resolve_program("pi", Some(r"C:\bin"), None, |c| ps1_only.contains(&c)).as_deref(),
+            Some(r"C:\bin\pi.ps1")
+        );
+        // Extensionless in an earlier PATH dir does not
+        // shadow a runnable shim in a later dir.
+        let split = [r"C:\a\pi", r"C:\b\pi.cmd"];
+        assert_eq!(
+            resolve_program("pi", Some(r"C:\a;C:\b"), None, |c| split.contains(&c)).as_deref(),
+            Some(r"C:\b\pi.cmd")
+        );
+        // Nothing but the extensionless file: last-resort
+        // fallback keeps old behaviour instead of not-found.
+        assert_eq!(
+            resolve_program("pi", Some(r"C:\bin"), None, |c| c == r"C:\bin\pi").as_deref(),
+            Some(r"C:\bin\pi")
+        );
+        // Explicit extensionless path: same preference.
+        assert_eq!(
+            resolve_program(r"C:\bin\pi", None, None, exists).as_deref(),
+            Some(r"C:\bin\pi.cmd")
+        );
     }
 
     #[test]

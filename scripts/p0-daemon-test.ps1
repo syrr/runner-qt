@@ -269,6 +269,37 @@ function Connect-Daemon {
 function Get-CIExe {
     param([string]$DestDir)
     $repo = "syrr/runner-qt"
+    # Clean the download dir first: a previous run leaves
+    # runner-qt-windows.zip behind and gh run download refuses
+    # to extract over it ("openat runner-qt-windows.zip: file
+    # exists", seen 2027-01-02 on rerun). Only ever delete the
+    # dedicated ci-exe dir this script owns; for any other
+    # destination remove just the known artifact files.
+    if (Test-Path $DestDir) {
+        $leaf = Split-Path -Leaf $DestDir.TrimEnd('\', '/')
+        try {
+            if ($leaf -eq "ci-exe") {
+                Remove-Item -Recurse -Force $DestDir -ErrorAction Stop
+            } else {
+                foreach ($name in @("runner-qt-windows.zip", "artifact.zip",
+                                    "runner-qt.exe", "runner-term.exe")) {
+                    $stale = Join-Path $DestDir $name
+                    if (Test-Path $stale) { Remove-Item -Force $stale -ErrorAction Stop }
+                }
+            }
+            Log "cleaned previous CI download in $DestDir"
+        } catch {
+            Log "could not clean $DestDir ($($_.Exception.Message)); using a fresh dir"
+            $DestDir = "$DestDir-$stamp-$(Get-Random -Maximum 99999)"
+        }
+        # Locked files (e.g. a daemon still running from the old
+        # exe) can survive Remove-Item without throwing; if the
+        # zip gh would extract over is still there, sidestep it.
+        if (Test-Path (Join-Path $DestDir "runner-qt-windows.zip")) {
+            Log "stale runner-qt-windows.zip still present; using a fresh dir"
+            $DestDir = "$DestDir-$stamp-$(Get-Random -Maximum 99999)"
+        }
+    }
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
     $gh = Get-Command gh -ErrorAction SilentlyContinue
     if ($gh) {
