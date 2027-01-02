@@ -99,6 +99,7 @@ mod win {
         NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
+    use windows_sys::Win32::UI::Controls::SS_LEFT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW,
@@ -112,7 +113,7 @@ mod win {
         BS_PUSHBUTTON, GWLP_USERDATA, HICON, HMENU,
         HWND_MESSAGE, IDI_APPLICATION, MF_GRAYED,
         MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN,
-        SM_CYSCREEN, SS_LEFT, TPM_RETURNCMD,
+        SM_CYSCREEN, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
         WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
         WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
@@ -280,7 +281,7 @@ mod win {
             // dialog is small and text-led.
             let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(0);
             let dpi = if hdc != 0 {
-                let d = GetDeviceCaps(hdc, LOGPIXELSX);
+                let d = GetDeviceCaps(hdc, LOGPIXELSX as i32);
                 windows_sys::Win32::Graphics::Gdi::ReleaseDC(0, hdc);
                 if d > 0 { d } else { 96 }
             } else {
