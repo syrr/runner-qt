@@ -1,5 +1,6 @@
 // MainWindow settings surface (split from main.cpp v0.23.31).
 #include "main_window.h"
+#include "settings_layout.h"
 #include "settings_table.h"
 
 void MainWindow::applyTerminalSettings() {
@@ -556,14 +557,13 @@ void MainWindow::openSettings(int page) {
                 : "本机已切换到官方 Runner");
         });
         dLayout->addWidget(backendCombo);
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "自有 daemon 随切换自动启动（同一 exe 的 --daemon），"
             "GUI 退出或切回官方后会话仍保留，切换后本机会话列表以新后端为准、切回可见原会话；远程节点在 companion "
             "驱动完成前仍经官方 Runner 委托。停止自有 daemon 会结束"
             "其全部会话；当前后端为自有 daemon 时停止后会自动重启"
             "（可用于更新 daemon 版本）。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
         auto *row = new QHBoxLayout;
@@ -618,11 +618,10 @@ void MainWindow::openSettings(int page) {
                 : "远程已切换到官方 Runner 委托");
         });
         dLayout->addWidget(remoteCombo);
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "自有 client 在自有 daemon 内运行，复用其身份与配对；"
             "同一节点只走一条路。切回委托不删除自有配对。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
     }
@@ -717,14 +716,13 @@ void MainWindow::openSettings(int page) {
                 });
         dLayout->addWidget(companionCheck);
         dLayout->addLayout(directRow);
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "默认关闭，不监听任何端口。修改在自有 daemon 重启后"
             "生效（用上方「停止自有 daemon」停止；当前后端为自有 "
             "daemon 时停止后会自动重启并应用新设置）。直连地址"
             "留空 = 仅 relay，不开直连监听。环境变量 "
             "RQ_COMPANION=1/0、RQ_COMPANION_DIRECT 可覆盖此设置。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
     }
@@ -741,16 +739,15 @@ void MainWindow::openSettings(int page) {
         auto *heading = sectionHeading("自有身份注册", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
         dLayout->addWidget(heading);
-        auto *status = new QLabel("尚未查询注册状态", directPage);
-        status->setWordWrap(true);
+        auto *status = settings_layout::wrapLabel(
+            "尚未查询注册状态", directPage);
         dLayout->addWidget(status);
-        auto *detail = new QLabel(directPage);
-        detail->setWordWrap(true);
+        auto *detail =
+            settings_layout::wrapLabel(QString(), directPage);
         detail->setTextInteractionFlags(
             Qt::TextSelectableByMouse);
         detail->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(detail);
-        auto *row = new QHBoxLayout;
         auto *startBtn = new QPushButton("开始注册", directPage);
         auto *openBtn =
             new QPushButton("打开授权页面", directPage);
@@ -766,12 +763,14 @@ void MainWindow::openSettings(int page) {
             new QPushButton("注销自有身份", directPage);
         auto *refreshBtn =
             new QPushButton("刷新状态", directPage);
-        for (auto *btn : {startBtn, openBtn, cancelBtn,
-                          confirmBtn, rejectBtn, pauseBtn,
-                          resumeBtn, signOutBtn, refreshBtn})
-            row->addWidget(btn);
-        row->addStretch();
-        dLayout->addLayout(row);
+        // Two rows (5 + 4): all 9 in one row need ~768px,
+        // wider than the 650px content area, and the right
+        // buttons were clipped (boss 2027-01-02).
+        dLayout->addLayout(settings_layout::buttonRow(
+            {startBtn, openBtn, cancelBtn, confirmBtn,
+             rejectBtn}));
+        dLayout->addLayout(settings_layout::buttonRow(
+            {pauseBtn, resumeBtn, signOutBtn, refreshBtn}));
         connect(startBtn, &QPushButton::clicked, this, [this] {
             sendCommand({{"cmd", "enrollmentStart"},
                          {"host", ""}});
@@ -908,7 +907,7 @@ void MainWindow::openSettings(int page) {
                              {"host", ""}});
                     }
                 });
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "默认未注册，不会自动注册。点击「开始注册」后，"
             "自有 daemon 会生成本机身份并向 hub 申请用户码；"
             "在浏览器打开授权页面、登录并批准这台电脑后，"
@@ -919,7 +918,6 @@ void MainWindow::openSettings(int page) {
             "启用（默认关闭）。暂停 relay 只断开 relay "
             "上线，不注销、不影响直连与远程 client。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
     }
@@ -933,11 +931,11 @@ void MainWindow::openSettings(int page) {
         auto *heading = sectionHeading("设备配对链接", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
         dLayout->addWidget(heading);
-        auto *status = new QLabel("配对窗口未打开", directPage);
-        status->setWordWrap(true);
+        auto *status = settings_layout::wrapLabel(
+            "配对窗口未打开", directPage);
         dLayout->addWidget(status);
-        auto *linkLabel = new QLabel(directPage);
-        linkLabel->setWordWrap(true);
+        auto *linkLabel =
+            settings_layout::wrapLabel(QString(), directPage);
         linkLabel->setTextInteractionFlags(
             Qt::TextSelectableByMouse);
         linkLabel->setForegroundRole(QPalette::Mid);
@@ -1000,7 +998,7 @@ void MainWindow::openSettings(int page) {
         };
         refreshPairingLinkUi_ = refreshUi;
         refreshUi();
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "在新设备上打开链接即可配对（直连或 relay 均可，"
             "不依赖 PIN）。链接 5 分钟内有效、只能用一次，"
             "连续输错 5 次窗口作废；重新生成会使旧链接失效。"
@@ -1008,7 +1006,6 @@ void MainWindow::openSettings(int page) {
             "生成前需先启用上方 companion host 并重启自有 "
             "daemon；relay 路由还需完成上方自有身份注册。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
     }
@@ -1019,12 +1016,11 @@ void MainWindow::openSettings(int page) {
         auto *heading = sectionHeading("runnerd 进程", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
         dLayout->addWidget(heading);
-        auto *status = new QLabel(
+        auto *status = settings_layout::wrapLabel(
             runnerdStatusText_.isEmpty()
                 ? QStringLiteral("正在检查…")
                 : runnerdStatusText_,
             directPage);
-        status->setWordWrap(true);
         settingsRunnerdStatus_ = status;
         dLayout->addWidget(status);
         auto *row = new QHBoxLayout;
@@ -1043,13 +1039,12 @@ void MainWindow::openSettings(int page) {
         row->addWidget(restartBtn);
         row->addStretch();
         dLayout->addLayout(row);
-        auto *note = new QLabel(
+        auto *note = settings_layout::wrapLabel(
             "IPC 应答时保持现有连接逻辑；未运行时优先启动 exe "
             "目录下的 runnerd.exe，缺失时从官方 Runner 安装复制，"
             "仍缺失时下载 upstream 官方安装包获取。重启会停止全部"
             "会话，官方 Runner 连接中会被拒绝。",
             directPage);
-        note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
         dLayout->addWidget(note);
         refreshRunnerdStatus();
@@ -1115,7 +1110,7 @@ void MainWindow::openSettings(int page) {
                 if (!host.isEmpty()) promptPin(host, QString());
             });
     unpairRow->addWidget(pairBtn);
-    auto *pairNote = new QLabel(
+    auto *pairNote = settings_layout::wrapLabel(
         "解除配对 / 账号与线路管理请在官方 Runner 中进行",
         directPage);
     pairNote->setForegroundRole(QPalette::Mid);
@@ -1346,8 +1341,8 @@ void MainWindow::openSettings(int page) {
     auto *accForm = new QFormLayout;
     accForm->setContentsMargins(0, 0, 0, 0);
     auto accRow = [&](const QString &label, const QString &value) {
-        auto *v = new QLabel(value.isEmpty() ? "—" : value, account);
-        v->setWordWrap(true);
+        auto *v = settings_layout::wrapLabel(
+            value.isEmpty() ? "—" : value, account);
         v->setTextInteractionFlags(Qt::TextSelectableByMouse);
         accForm->addRow(label, v);
     };
@@ -1368,10 +1363,9 @@ void MainWindow::openSettings(int page) {
         accRow("最近错误", remoteError_ +
                    "（请在官方 Runner 中检查登录）");
     accLayout->addLayout(accForm);
-    auto *accNote = new QLabel(
+    auto *accNote = settings_layout::wrapLabel(
         "委托本机官方 Runner 连接远程节点；登录与账户管理请在官方 Runner 中进行。",
         account);
-    accNote->setWordWrap(true);
     accLayout->addWidget(accNote);
     directPage->setParent(account);
     accLayout->addWidget(directPage, 1);

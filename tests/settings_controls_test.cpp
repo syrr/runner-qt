@@ -26,6 +26,7 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 #endif
 #include <cstdio>
 #include "light_style.h"
+#include "settings_layout.h"
 #include "settings_logic.h"
 #include "settings_table.h"
 
@@ -157,6 +158,73 @@ int main(int argc, char **argv) {
         CHECK(table->height() == tall);
         while (table->rowCount() > 1) table->removeRow(0);
         CHECK(table->height() == 150); // min height floor
+    }
+    // Account page fits the dialog content width (boss
+    // 2027-01-02: 设置/账户页宽度不够，部分内容被遮挡).
+    // Dialog 820 - nav 170 = 650 for the page; the page
+    // scroll area's horizontal scrollbar is off, so the
+    // content minimum width must not exceed 650. Before
+    // the fix the enrollment section's 9 buttons in one
+    // row (~768px) and wrap labels holding a verification
+    // URI / pairing link (longest-word minimum) clipped
+    // the right side.
+    {
+        auto *page = new QWidget; // scroll area owns it
+        auto *pageLayout = new QVBoxLayout(page);
+        pageLayout->setContentsMargins(20, 16, 20, 16);
+        auto *detail = settings_layout::wrapLabel(
+            "授权页面：https://runner.yeelinks.com.cn/device"
+            "?user_code=ABCD-EFGH&extra="
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", page);
+        pageLayout->addWidget(detail);
+        auto *link = settings_layout::wrapLabel(
+            "runner://pair?v=1&fp=300c9c9603b92a4b39ed&k="
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"
+            "QRSTUVWXYZ0123456789-_abcdefghijklmnopqrstuv",
+            page);
+        pageLayout->addWidget(link);
+        QVector<QPushButton *> buttons;
+        for (const char *text :
+             {"开始注册", "打开授权页面", "取消", "确认账号",
+              "拒绝", "暂停 relay", "恢复 relay",
+              "注销自有身份", "刷新状态"})
+            buttons.append(new QPushButton(
+                QString::fromUtf8(text), page));
+        pageLayout->addLayout(settings_layout::buttonRow(
+            {buttons[0], buttons[1], buttons[2], buttons[3],
+             buttons[4]}));
+        pageLayout->addLayout(settings_layout::buttonRow(
+            {buttons[5], buttons[6], buttons[7],
+             buttons[8]}));
+        // Tall enough that the outer frame must scroll.
+        for (int i = 0; i < 20; ++i)
+            pageLayout->addWidget(settings_layout::wrapLabel(
+                "说明文字说明文字说明文字说明文字说明文字"
+                "说明文字说明文字说明文字说明文字", page));
+        pageLayout->addStretch(1);
+        CHECK(page->minimumSizeHint().width() <= 650);
+        QScrollArea scroll;
+        scroll.setWidgetResizable(true);
+        scroll.setFrameShape(QFrame::NoFrame);
+        scroll.setHorizontalScrollBarPolicy(
+            Qt::ScrollBarAlwaysOff);
+        scroll.setWidget(page);
+        scroll.resize(650, 600);
+        scroll.show();
+        QApplication::processEvents();
+        CHECK(page->width() == scroll.viewport()->width());
+        CHECK(detail->width() <= 610);
+        CHECK(link->width() <= 610);
+        // Long words wrap instead of clipping: both labels
+        // are taller than one line.
+        CHECK(detail->height() >
+              detail->fontMetrics().height());
+        CHECK(link->height() > link->fontMetrics().height());
+        for (auto *btn : buttons)
+            CHECK(btn->x() + btn->width() <= page->width());
+        CHECK(scroll.verticalScrollBar()->maximum() > 0);
+        CHECK(!scroll.horizontalScrollBar()->isVisible());
     }
     std::printf("height=%d buttonW=%d\n", cur->height(), arrow.width());
     std::printf(failures ? "%d failures\n" : "all ok\n", failures);
