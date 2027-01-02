@@ -116,7 +116,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// (GUI + `--daemon-stop` + probes); mirror that here so
 /// an excess client is disconnected instead of failing
 /// the next accept.
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 64;
 /// Per-client outbound queue, in encoded frames. Output
 /// frames are at most one 64 KiB PTY read (base64 in
 /// JSON), so this bounds a stalled client to a few tens
@@ -414,6 +414,22 @@ impl Runtime {
     ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
         let mut inner = self.inner.lock().unwrap();
         Self::insert_client_locked(&mut inner, name.into(), disconnect)
+    }
+
+    /// Register an in-process companion client (P1 host
+    /// driver): receives the same encoded EVENT frames as
+    /// pipe clients; commands go through handle_command
+    /// with this id as origin, input via handle_input.
+    pub fn register_external_client(
+        &self,
+        name: impl Into<String>,
+    ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::insert_client_locked(&mut inner, name.into(), None)
+    }
+    pub fn remove_external_client(&self, id: ClientId) { self.remove_client(id); }
+    pub fn overview_value(&self) -> Value {
+        self.inner.lock().unwrap().registry.overview()
     }
 
     /// Register a pipe client and queue WELCOME + the
@@ -1122,6 +1138,7 @@ pub fn serve(_runtime: &Arc<Runtime>) -> io::Result<()> {
 /// shutdown. This is the `--daemon` process body.
 pub fn run_daemon_with(config: DaemonConfig) -> io::Result<()> {
     let runtime = Runtime::new(config)?;
+    crate::own_host::maybe_start(runtime.clone(), runtime.stop_flag());
     serve(&runtime)
 }
 

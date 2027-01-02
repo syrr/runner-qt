@@ -29,6 +29,14 @@ pub mod daemon_platform;
 pub mod transport;
 #[allow(dead_code)]
 pub mod daemon_runtime;
+#[allow(dead_code)]
+pub mod identity_store;
+#[allow(dead_code)]
+pub mod companion_host;
+#[allow(dead_code)]
+pub mod companion_client;
+#[allow(dead_code)]
+pub mod own_host;
 mod own_client;
 mod local;
 pub use local::term;
