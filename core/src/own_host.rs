@@ -226,15 +226,127 @@ fn resolve_config(state_enabled: bool, state_direct: &str,
     (enabled, direct)
 }
 
+/// OS version string in upstream's shape
+/// ("Windows 10 22H2", /etc/os-release PRETTY_NAME);
+/// "" when undetectable -- HostInfo::normalized turns
+/// that into "unknown", upstream's own fallback. Never
+/// send an empty osVersion: the hub rejected
+/// StartEnrollment with invalid_argument on boss's HP
+/// (2027-01-02) when this was hard-coded empty.
+/// Cached: host_info() is called on several paths and
+/// the Windows probe spawns reg.exe.
+fn os_version() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            windows_os_version().unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("PRETTY_NAME=")
+                            .map(|v| v.trim_matches('"')
+                                .to_owned())
+                    })
+                })
+                .unwrap_or_default()
+        }
+    })
+}
+
+/// Registry CurrentVersion probe via reg.exe (no new
+/// dependency); same values upstream reads with winreg.
+#[cfg(windows)]
+fn windows_os_version() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new("reg")
+        .args(["query",
+               r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+               "/v", "CurrentBuildNumber"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output().ok()?;
+    let build = parse_reg_sz(
+        &String::from_utf8_lossy(&output.stdout),
+        "CurrentBuildNumber")?;
+    let output = std::process::Command::new("reg")
+        .args(["query",
+               r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+               "/v", "DisplayVersion"])
+        .creation_flags(0x0800_0000)
+        .output().ok()?;
+    let display = parse_reg_sz(
+        &String::from_utf8_lossy(&output.stdout),
+        "DisplayVersion")?;
+    windows_version(&build, &display)
+}
+
+#[cfg(any(windows, test))]
+fn parse_reg_sz(output: &str, name: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(name)
+            && parts.next() == Some("REG_SZ")
+        {
+            parts.next().map(str::to_owned)
+        } else {
+            None
+        }
+    })
+}
+
+/// Upstream windows_version: build >= 22000 is 11.
+#[cfg(any(windows, test))]
+fn windows_version(build: &str, display: &str)
+    -> Option<String>
+{
+    let build: u32 = build.trim().parse().ok()?;
+    let display = display.trim();
+    if display.is_empty() {
+        return None;
+    }
+    Some(format!("Windows {} {}",
+                 if build >= 22000 { "11" } else { "10" },
+                 display))
+}
+
 fn host_info() -> HostInfo {
-    HostInfo {
-        hostname: std::env::var("COMPUTERNAME")
+    HostInfo::normalized(
+        &std::env::var("COMPUTERNAME")
             .unwrap_or_else(|_| "runner-qt".into()),
-        platform: if cfg!(windows) { "windows".into() }
-                  else { "linux".into() },
-        arch: std::env::consts::ARCH.into(),
-        os_version: String::new(),
-        runner_version: env!("CARGO_PKG_VERSION").into(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        os_version(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// GUI-facing StartEnrollment failure text. Always
+/// carries the hub's HTTP status, error code and
+/// (redacted, capped) message when present, so a
+/// rejection is diagnosable from the GUI text alone --
+/// the 2027-01-02 HP failure showed only a generic
+/// "可能需要更新" with the hub detail discarded.
+fn enrollment_start_error(status: u16, code: RpcErrorCode,
+                          hub_message: &str) -> String {
+    let detail = redact(hub_message.trim());
+    let detail: String = detail.chars().take(200).collect();
+    let suffix = if detail.is_empty() {
+        format!("（HTTP {status} {}）", code.as_str())
+    } else {
+        format!("（HTTP {status} {}：{detail}）",
+                code.as_str())
+    };
+    match code {
+        RpcErrorCode::ResourceExhausted =>
+            format!("hub 繁忙，请稍后再试{suffix}"),
+        RpcErrorCode::InvalidArgument => format!(
+            "hub 拒绝注册请求，可能需要更新 RunnerQt{suffix}"),
+        _ => format!("注册请求失败{suffix}"),
     }
 }
 
@@ -1088,7 +1200,9 @@ impl Shared {
                     return;
                 }
                 let message = match &e {
-                    TransportError::HttpStatus { code, .. } => {
+                    TransportError::HttpStatus {
+                        status, code, message: hub_message, ..
+                    } => {
                         let mut enroll =
                             self.enroll.lock().unwrap();
                         if let Some(attempt) =
@@ -1101,16 +1215,8 @@ impl Shared {
                                     now_secs());
                             }
                         }
-                        match code {
-                            RpcErrorCode::ResourceExhausted =>
-                                "hub 繁忙，请稍后再试".to_string(),
-                            RpcErrorCode::InvalidArgument =>
-                                "hub 拒绝注册请求，可能需要更新 RunnerQt"
-                                    .to_string(),
-                            _ => format!(
-                                "注册请求失败：{}",
-                                redact(&e.to_string())),
-                        }
+                        enrollment_start_error(
+                            *status, *code, hub_message)
                     }
                     _ => format!(
                         "注册请求失败：{}",
@@ -1456,8 +1562,11 @@ mod tests {
     use super::{
         enrollment_awaiting_event, enrollment_confirming_event,
         enrollment_enrolled_event, enrollment_idle_event,
-        EnrollState, LinkWindow, Shared, SharedInner, StoreTrust,
+        enrollment_start_error, host_info, parse_reg_sz,
+        windows_version, EnrollState, LinkWindow, Shared,
+        SharedInner, StoreTrust,
     };
+    use crate::hub::RpcErrorCode;
     use crate::companion_host::TrustStore;
     use crate::hub::{PairMode, RejectReason, RouteKind};
     use crate::daemon_runtime::{DaemonConfig, Runtime};
@@ -1710,6 +1819,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// End-to-end enrollment driver against a loopback
+    #[test]
+    fn host_info_fields_never_empty() {
+        // Regression (boss HP 2027-01-02): os_version was
+        // hard-coded "" and StartEnrollment was rejected
+        // invalid_argument. Every field must be non-empty
+        // on any platform the tests run on.
+        let info = host_info();
+        for value in [&info.hostname, &info.platform,
+                      &info.arch, &info.os_version,
+                      &info.runner_version] {
+            assert!(!value.trim().is_empty(), "{info:?}");
+        }
+        info.validate().unwrap();
+        assert_eq!(windows_version("19045", "22H2").unwrap(),
+                   "Windows 10 22H2");
+        assert_eq!(windows_version("22631", "24H2").unwrap(),
+                   "Windows 11 24H2");
+        assert!(windows_version("bad", "").is_none());
+        let reg = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\x\r\n    \
+                   CurrentBuildNumber    REG_SZ    19045\r\n";
+        assert_eq!(parse_reg_sz(reg, "CurrentBuildNumber")
+                   .unwrap(), "19045");
+        assert!(parse_reg_sz(reg, "DisplayVersion").is_none());
+    }
+
+    #[test]
+    fn enrollment_start_error_carries_hub_detail() {
+        let msg = enrollment_start_error(
+            400, RpcErrorCode::InvalidArgument,
+            "host.os_version is required");
+        assert!(msg.contains("HTTP 400 invalid_argument"));
+        assert!(msg.contains("host.os_version is required"));
+        // Empty hub message still shows status + code.
+        let msg = enrollment_start_error(
+            429, RpcErrorCode::ResourceExhausted, "  ");
+        assert!(msg.contains("HTTP 429 resource_exhausted"));
+        // Secrets in a hub message are redacted.
+        let cred = format!("rhc_{}", "a".repeat(43));
+        let msg = enrollment_start_error(
+            400, RpcErrorCode::InvalidArgument,
+            &format!("bad {cred}"));
+        assert!(!msg.contains(&cred), "{msg}");
+    }
+
     /// fake hub: start -> awaiting (user code shown,
     /// device code never in the event) -> approved ->
     /// confirming (persisted paused) -> confirm ->
@@ -1855,6 +2008,25 @@ mod tests {
         assert_eq!(seen.len(), 4, "{seen:?}");
         assert!(seen[0].contains("StartEnrollment"));
         assert!(seen[0].contains("hostKey"));
+        // Exact StartEnrollment body: host fields all
+        // present and non-empty (empty osVersion was
+        // rejected by the real hub, 2027-01-02).
+        let body: serde_json::Value = serde_json::from_str(
+            seen[0].split("body=").nth(1).unwrap()).unwrap();
+        let host = body["host"].as_object().unwrap();
+        let mut keys: Vec<&str> =
+            host.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["arch", "hostname", "osVersion",
+                          "platform", "runnerVersion"]);
+        for (k, v) in host {
+            assert!(!v.as_str().unwrap_or("").trim().is_empty(),
+                    "{k} empty in {body}");
+        }
+        assert_eq!(body["host"]["runnerVersion"],
+                   env!("CARGO_PKG_VERSION"));
+        assert!(body["hostKey"].as_str()
+                .is_some_and(|k| !k.is_empty()));
         assert!(seen[1].contains("PollEnrollment"));
         assert!(seen[1].contains("secret-device-code"));
         assert!(seen[3].contains("SignOutHost"));

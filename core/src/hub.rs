@@ -572,10 +572,14 @@ impl Account {
     }
 }
 
-/// `HostInfo` (02 §4.1). Upstream applies length caps and
-/// normalisation whose exact values are not in the protocol
-/// doc; this skeleton rejects empty hostname/platform and
-/// fields over 256 chars, labelled as a local choice.
+/// `HostInfo` (02 §4.1). Mirrors upstream
+/// `HostInfo::normalized` (runner-core remote/identity.rs,
+/// verified against upstream main 1be9ae61 2027-01-02):
+/// every field is trimmed, byte-capped and never empty
+/// (empty becomes "unknown"). Sending an empty field --
+/// osVersion was "" -- is outside what upstream ever
+/// sends and the hub answers StartEnrollment with
+/// invalid_argument (boss HP, 2027-01-02).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HostInfo {
     pub hostname: String,
@@ -585,19 +589,63 @@ pub struct HostInfo {
     pub runner_version: String,
 }
 
+fn bounded_host_field(value: &str, limit: usize) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return "unknown".into();
+    }
+    let mut end = value.len().min(limit);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].into()
+}
+
 impl HostInfo {
+    /// Upstream normalisation, byte caps included:
+    /// hostname 255, arch 16 (aarch64 -> arm64, other
+    /// values lowercased to [a-z0-9_]), osVersion 64,
+    /// runnerVersion 32; platform macos/windows, else
+    /// linux.
+    pub fn normalized(hostname: &str, platform: &str,
+                      arch: &str, os_version: &str,
+                      version: &str) -> HostInfo {
+        HostInfo {
+            hostname: bounded_host_field(hostname, 255),
+            platform: match platform {
+                "macos" => "macos",
+                "windows" => "windows",
+                _ => "linux",
+            }.into(),
+            arch: bounded_host_field(
+                &if arch == "aarch64" {
+                    "arm64".into()
+                } else {
+                    arch.to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_lowercase()
+                            || c.is_ascii_digit() || *c == '_')
+                        .collect::<String>()
+                }, 16),
+            os_version: bounded_host_field(os_version, 64),
+            runner_version: bounded_host_field(version, 32),
+        }
+    }
     pub fn validate(&self) -> HubResult<()> {
-        for (name, value) in [
-            ("hostname", &self.hostname), ("platform", &self.platform),
-            ("arch", &self.arch), ("osVersion", &self.os_version),
-            ("runnerVersion", &self.runner_version),
+        for (name, value, limit) in [
+            ("hostname", &self.hostname, 255),
+            ("platform", &self.platform, 16),
+            ("arch", &self.arch, 16),
+            ("osVersion", &self.os_version, 64),
+            ("runnerVersion", &self.runner_version, 32),
         ] {
-            if value.chars().count() > 256 {
+            if value.trim().is_empty() {
+                return Err(HubError::MissingField(name));
+            }
+            if value.len() > limit {
                 return Err(HubError::InvalidField(name));
             }
         }
-        if self.hostname.is_empty() { return Err(HubError::MissingField("hostname")); }
-        if self.platform.is_empty() { return Err(HubError::MissingField("platform")); }
         Ok(())
     }
     pub fn to_json(&self) -> Value {
@@ -608,15 +656,16 @@ impl HostInfo {
         })
     }
     pub fn from_json(v: &Value) -> HubResult<HostInfo> {
-        let info = HostInfo {
-            hostname: opt_str(v, "hostname").unwrap_or_default().to_string(),
-            platform: opt_str(v, "platform").unwrap_or_default().to_string(),
-            arch: opt_str(v, "arch").unwrap_or_default().to_string(),
-            os_version: opt_str(v, "osVersion").unwrap_or_default().to_string(),
-            runner_version: opt_str(v, "runnerVersion").unwrap_or_default().to_string(),
-        };
-        info.validate()?;
-        Ok(info)
+        // Tolerant reader: missing/empty fields normalise
+        // to "unknown" exactly as upstream's sender would
+        // have produced them.
+        Ok(HostInfo::normalized(
+            opt_str(v, "hostname").unwrap_or_default(),
+            opt_str(v, "platform").unwrap_or_default(),
+            opt_str(v, "arch").unwrap_or_default(),
+            opt_str(v, "osVersion").unwrap_or_default(),
+            opt_str(v, "runnerVersion").unwrap_or_default(),
+        ))
     }
 }
 
@@ -688,6 +737,16 @@ pub enum RpcErrorCode {
 }
 
 impl RpcErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RpcErrorCode::InvalidArgument => "invalid_argument",
+            RpcErrorCode::ResourceExhausted => "resource_exhausted",
+            RpcErrorCode::Unauthenticated => "unauthenticated",
+            RpcErrorCode::Unavailable => "unavailable",
+            RpcErrorCode::Internal => "internal",
+            RpcErrorCode::Unknown => "unknown",
+        }
+    }
     pub fn parse(s: &str) -> RpcErrorCode {
         match s {
             "invalid_argument" => RpcErrorCode::InvalidArgument,
@@ -3435,6 +3494,58 @@ mod tests {
         assert!(b64_decode("!!!").is_err());
         assert_eq!(b64url_decode(&b64url_encode(&[251, 255, 254])).unwrap(),
                    vec![251, 255, 254]);
+    }
+
+    #[test]
+    fn host_info_normalized_never_empty() {
+        // Regression (boss HP 2027-01-02): osVersion ""
+        // reached StartEnrollment and the hub answered
+        // invalid_argument. Upstream normalisation makes
+        // every field non-empty ("unknown" fallback).
+        let info = HostInfo::normalized(
+            "HP", "windows", "x86_64", "", "0.23.59");
+        assert_eq!(info.os_version, "unknown");
+        assert_eq!(info.hostname, "HP");
+        assert_eq!(info.platform, "windows");
+        assert_eq!(info.arch, "x86_64");
+        info.validate().unwrap();
+        let info = HostInfo::normalized(
+            "", "plan9", "aarch64", "Windows 10 22H2", "");
+        assert_eq!(info.hostname, "unknown");
+        assert_eq!(info.platform, "linux");
+        assert_eq!(info.arch, "arm64");
+        assert_eq!(info.runner_version, "unknown");
+        // Byte caps match upstream (255/16/64/32).
+        let info = HostInfo::normalized(
+            &"主".repeat(200), "windows", "x86_64",
+            &"版".repeat(50), &"9".repeat(40));
+        assert!(info.hostname.len() <= 255);
+        assert!(info.os_version.len() <= 64);
+        assert_eq!(info.runner_version.len(), 32);
+        info.validate().unwrap();
+        // validate refuses any empty field outright.
+        let mut bad = host_info();
+        bad.os_version = String::new();
+        assert!(bad.validate().is_err());
+        let origin = Origin::default_hub();
+        assert!(start_enrollment_request(
+            &origin, &bad, &PublicKey32([7; 32])).is_err());
+        // Exact StartEnrollment body shape.
+        let req = start_enrollment_request(
+            &origin,
+            &HostInfo::normalized("HP", "windows", "x86_64",
+                                  "Windows 10 22H2", "0.23.59"),
+            &PublicKey32([7; 32])).unwrap();
+        assert_eq!(req.body, json!({
+            "host": {
+                "hostname": "HP",
+                "platform": "windows",
+                "arch": "x86_64",
+                "osVersion": "Windows 10 22H2",
+                "runnerVersion": "0.23.59",
+            },
+            "hostKey": PublicKey32([7; 32]).to_b64(),
+        }));
     }
 
     #[test]
