@@ -237,6 +237,13 @@ int main() {
               .find("重新生成") != std::string::npos);
     CHECK(pairingLinkStatusText("error", false)
               .find("失败") != std::string::npos);
+    // Host PIN status shaping (never the PIN itself).
+    CHECK(pairingPinStatusText(false, false)
+              .find("未设置") != std::string::npos);
+    CHECK(pairingPinStatusText(true, false)
+              == "配对 PIN：已设置");
+    CHECK(pairingPinStatusText(true, true)
+              .find("已锁定") != std::string::npos);
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

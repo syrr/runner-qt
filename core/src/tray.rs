@@ -30,7 +30,7 @@ use crate::daemon_runtime::Runtime;
 
 /// Tooltip / menu status line. Pure, unit-tested.
 pub fn status_text(sessions: usize) -> String {
-    format!("RunnerQt daemon 运行中 · 会话 {sessions}")
+    format!("RunnerQt daemon 运行中 · 运行中会话 {sessions}")
 }
 
 #[cfg(windows)]
@@ -165,7 +165,7 @@ mod win {
 
     fn confirm_stop(hwnd: HWND, sessions: usize) -> bool {
         let text = wide(&format!(
-            "停止 daemon 将结束全部自有会话（当前 {sessions} 个），确定？"
+            "停止 daemon 将结束全部自有会话（当前运行中 {sessions} 个），确定？"
         ));
         let caption = wide("RunnerQt daemon");
         unsafe {
@@ -185,7 +185,7 @@ mod win {
                 return;
             }
             let status =
-                wide(&status_text(state.runtime.session_count()));
+                wide(&status_text(state.runtime.running_session_count()));
             AppendMenuW(
                 menu,
                 MF_STRING | MF_GRAYED,
@@ -217,7 +217,7 @@ mod win {
                 MENU_STOP => {
                     if confirm_stop(
                         hwnd,
-                        state.runtime.session_count(),
+                        state.runtime.running_session_count(),
                     ) {
                         // Same shutdown command as Settings
                         // stop / --daemon-stop: snapshot,
@@ -250,7 +250,7 @@ mod win {
                 // Explorer restarted: icon is gone, re-add.
                 let instance = GetModuleHandleW(std::ptr::null());
                 let tip =
-                    status_text(state.runtime.session_count());
+                    status_text(state.runtime.running_session_count());
                 add_icon(hwnd, load_icon(instance), &tip);
                 state.last_tip = tip;
                 return 0;
@@ -268,7 +268,7 @@ mod win {
                 }
                 WM_TIMER => {
                     let tip = status_text(
-                        state.runtime.session_count(),
+                        state.runtime.running_session_count(),
                     );
                     if tip != state.last_tip {
                         let instance =
@@ -385,7 +385,7 @@ mod win {
             let taskbar_created = RegisterWindowMessageW(
                 wide("TaskbarCreated").as_ptr(),
             );
-            let tip = status_text(runtime.session_count());
+            let tip = status_text(runtime.running_session_count());
             let state = Box::new(TrayState {
                 runtime,
                 taskbar_created,
@@ -453,11 +453,11 @@ mod tests {
     fn status_text_reports_session_count() {
         assert_eq!(
             status_text(0),
-            "RunnerQt daemon 运行中 · 会话 0"
+            "RunnerQt daemon 运行中 · 运行中会话 0"
         );
         assert_eq!(
             status_text(3),
-            "RunnerQt daemon 运行中 · 会话 3"
+            "RunnerQt daemon 运行中 · 运行中会话 3"
         );
     }
 }

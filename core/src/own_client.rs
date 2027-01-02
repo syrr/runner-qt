@@ -189,6 +189,7 @@ fn event_active(event: &Value, active: Active) -> bool {
     // account page must update while 本机 is official.
     if event["event"].as_str() == Some("enrollment")
         || event["event"].as_str() == Some("pairingLink")
+        || event["event"].as_str() == Some("pairingPin")
         || crate::daemon_runtime::is_local_admin_cmd(
             event["tag"].as_str().unwrap_or(""))
     {

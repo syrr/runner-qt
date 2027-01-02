@@ -590,6 +590,8 @@ void MainWindow::openSettings(int page) {
                          {"host", ""}});
             sendCommand({{"cmd", "pairingLinkStatus"},
                          {"host", ""}});
+            sendCommand({{"cmd", "pairingPinStatus"},
+                         {"host", ""}});
         }
     });
     // Own enrollment (P1): register the own daemon's
@@ -820,9 +822,60 @@ void MainWindow::openSettings(int page) {
     // only; relay route needs enrollment + daemon
     // restart after a mode switch.
     {
-        auto *heading = sectionHeading("设备配对链接", directPage);
+        auto *heading = sectionHeading("设备配对", directPage);
         heading->setContentsMargins(0, 14, 0, 2);
         bLayout->addWidget(heading);
+        // Host PIN: Runner15 pairs by PIN only (no
+        // runner:// link handling), so this is the iOS
+        // pairing path. Daemon validates (6 digits,
+        // weak rejected) and never echoes the PIN back.
+        auto *pinStatus = settings_layout::wrapLabel(
+            QString::fromStdString(
+                settings_logic::pairingPinStatusText(
+                    false, false)),
+            directPage);
+        bLayout->addWidget(pinStatus);
+        auto *pinRow = new QHBoxLayout;
+        auto *setPinBtn =
+            new QPushButton("设置配对 PIN", directPage);
+        auto *unlockPinBtn =
+            new QPushButton("解锁 PIN", directPage);
+        pinRow->addWidget(setPinBtn);
+        pinRow->addWidget(unlockPinBtn);
+        pinRow->addStretch();
+        bLayout->addLayout(pinRow);
+        connect(setPinBtn, &QPushButton::clicked, this,
+                [this] {
+            bool ok = false;
+            QString pin = QInputDialog::getText(
+                this, "设置配对 PIN",
+                "6 位数字（不要用连续或重复数字）。\n"
+                "在 Runner15 里输入同一 PIN 配对本机。",
+                QLineEdit::Password, QString(), &ok);
+            if (!ok || pin.isEmpty()) return;
+            sendCommand({{"cmd", "pairingPinSet"},
+                         {"host", ""},
+                         {"pin", pin.trimmed()}});
+        });
+        connect(unlockPinBtn, &QPushButton::clicked, this,
+                [this] {
+            sendCommand({{"cmd", "pairingPinUnlock"},
+                         {"host", ""}});
+        });
+        auto refreshPinUi = [this, pinStatus, unlockPinBtn] {
+            bool hasPin = pairingPin_["hasPin"].toBool();
+            bool locked = pairingPin_["locked"].toBool();
+            QString text = QString::fromStdString(
+                settings_logic::pairingPinStatusText(
+                    hasPin, locked));
+            QString error =
+                pairingPin_["error"].toString();
+            if (!error.isEmpty()) text += "\n" + error;
+            pinStatus->setText(text);
+            unlockPinBtn->setVisible(locked);
+        };
+        refreshPairingPinUi_ = refreshPinUi;
+        refreshPinUi();
         auto *status = settings_layout::wrapLabel(
             "配对窗口未打开", directPage);
         bLayout->addWidget(status);
@@ -1518,6 +1571,7 @@ void MainWindow::openSettings(int page) {
     if (startPage == settings_logic::kAccountPage) {
         sendCommand({{"cmd", "enrollmentStatus"}, {"host", ""}});
         sendCommand({{"cmd", "pairingLinkStatus"}, {"host", ""}});
+        sendCommand({{"cmd", "pairingPinStatus"}, {"host", ""}});
     }
     auto *outer = new QVBoxLayout;
     outer->setContentsMargins(0, 0, 0, 0);

@@ -195,7 +195,8 @@ int main(int argc, char **argv) {
         for (const char *text :
              {"开始注册", "打开授权页面", "取消", "确认账号",
               "拒绝", "注销", "重启内置 daemon",
-              "生成配对链接", "复制链接", "关闭窗口"})
+              "生成配对链接", "复制链接", "关闭窗口",
+              "设置配对 PIN", "解锁 PIN"})
             buttons.append(new QPushButton(
                 QString::fromUtf8(text), page));
         pageLayout->addLayout(settings_layout::buttonRow(
@@ -205,6 +206,8 @@ int main(int argc, char **argv) {
             {buttons[6]}));
         pageLayout->addLayout(settings_layout::buttonRow(
             {buttons[7], buttons[8], buttons[9]}));
+        pageLayout->addLayout(settings_layout::buttonRow(
+            {buttons[10], buttons[11]}));
         // Tall enough that the outer frame must scroll.
         for (int i = 0; i < 40; ++i)
             pageLayout->addWidget(settings_layout::wrapLabel(

@@ -787,6 +787,19 @@ impl Shared {
                 self.broadcast_pairing_link_status();
                 Ok(())
             }
+            "pairingPinStatus" => {
+                self.broadcast_pairing_pin(None);
+                Ok(())
+            }
+            "pairingPinSet" => {
+                self.set_pairing_pin(
+                    cmd["pin"].as_str().unwrap_or(""));
+                Ok(())
+            }
+            "pairingPinUnlock" => {
+                self.unlock_pairing_pin();
+                Ok(())
+            }
             other => Err(format!("未知注册命令：{other}")),
         }
     }
@@ -815,6 +828,83 @@ impl Shared {
         };
         drop(link);
         self.broadcast_pairing_link(event);
+    }
+
+    /// Host pairing PIN state for Settings. The PIN
+    /// itself is never in the event -- only whether one
+    /// is set and whether failures locked it.
+    fn broadcast_pairing_pin(&self, error: Option<String>) {
+        let (has_pin, locked) = match self.store() {
+            Ok(store) => {
+                let store = store.lock().unwrap();
+                (store.has_pin(), store.pin_guard().pin_locked)
+            }
+            Err(_) => (false, false),
+        };
+        let mut event = json!({
+            "event": "pairingPin", "host": "",
+            "hasPin": has_pin, "locked": locked});
+        if let Some(error) = error {
+            event["error"] = json!(error);
+        }
+        // Pipe GUI clients only (broadcast_event excludes
+        // external peers, like the pairing link).
+        self.runtime.broadcast_event(event);
+    }
+
+    /// Set/replace the host PIN (Runner15 pairs by PIN
+    /// only -- it has no runner:// link handling, so
+    /// without this iOS cannot pair the own host at
+    /// all; boss 2027-01-02). StoreTrust reads the PIN
+    /// from the store on every admission, so it takes
+    /// effect immediately, no daemon restart. Setting
+    /// also resets the failure lock (store semantics).
+    fn set_pairing_pin(&self, pin: &str) {
+        if !valid_pin(pin) {
+            return self.broadcast_pairing_pin(Some(
+                "PIN 必须是 6 位数字".into()));
+        }
+        if is_weak_pin(pin) {
+            return self.broadcast_pairing_pin(Some(
+                "PIN 太简单（连续或重复数字），请换一个".into()));
+        }
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(e) => {
+                return self.broadcast_pairing_pin(Some(
+                    format!("读取自有身份失败：{}",
+                            redact(&e))));
+            }
+        };
+        let result = {
+            let mut store = store.lock().unwrap();
+            // PIN lives on the host identity record;
+            // provision it like pairing-link open does.
+            store
+                .load_or_create_host_identity(now_secs())
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    store.set_pin(pin)
+                        .map_err(|e| e.to_string())
+                })
+        };
+        match result {
+            Ok(_) => self.broadcast_pairing_pin(None),
+            Err(e) => self.broadcast_pairing_pin(Some(
+                format!("设置 PIN 失败：{}", redact(&e)))),
+        }
+    }
+
+    fn unlock_pairing_pin(&self) {
+        let result = self.store().and_then(|store| {
+            store.lock().unwrap().unlock_pin()
+                .map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(()) => self.broadcast_pairing_pin(None),
+            Err(e) => self.broadcast_pairing_pin(Some(
+                format!("解锁 PIN 失败：{}", redact(&e)))),
+        }
     }
 
     fn open_pairing_link(&self) {
@@ -1936,6 +2026,50 @@ mod tests {
                         "{secret} in {text}");
             }
         }
+    }
+
+    #[test]
+    fn pairing_pin_set_weak_rejected_and_unlock() {
+        // Boss 2027-01-02: Runner15 pairs by PIN only,
+        // own host had no way to set one. Weak/invalid
+        // PINs are refused without touching the store;
+        // a good PIN persists (StoreTrust reads it live)
+        // and setting/unlocking clears the lock.
+        let (shared, dir) = test_shared("pairing-pin");
+        for bad in ["123456", "111111", "654321",
+                    "12345", "12345a", ""] {
+            shared.set_pairing_pin(bad);
+            let store = shared.store().unwrap();
+            let store = store.lock().unwrap();
+            assert!(!store.has_pin(), "{bad}");
+            // Rejected before identity provisioning.
+            assert!(store.host_identity().is_none(), "{bad}");
+        }
+        shared.set_pairing_pin("135790");
+        {
+            let store = shared.store().unwrap();
+            let store = store.lock().unwrap();
+            assert!(store.has_pin());
+            assert_eq!(
+                store.pin().unwrap().as_str(), "135790");
+            assert!(!store.pin_guard().pin_locked);
+        }
+        // Lock it with failures, then unlock locally.
+        {
+            let store = shared.store().unwrap();
+            let mut store = store.lock().unwrap();
+            for _ in 0..crate::hub::PIN_MAX_FAILURES {
+                store.record_pin_failure().unwrap();
+            }
+            assert!(store.pin_guard().pin_locked);
+        }
+        shared.unlock_pairing_pin();
+        let store = shared.store().unwrap();
+        let store = store.lock().unwrap();
+        assert!(!store.pin_guard().pin_locked);
+        assert!(store.has_pin());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

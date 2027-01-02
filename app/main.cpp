@@ -395,6 +395,9 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             ev["link"] = pairingLink_["link"];
         pairingLink_ = ev;
         if (refreshPairingLinkUi_) refreshPairingLinkUi_();
+    } else if (type == "pairingPin") {
+        pairingPin_ = ev;
+        if (refreshPairingPinUi_) refreshPairingPinUi_();
     } else if (type == "nodes") {
         localEnabled_ = ev["localEnabled"].toBool(true);
         accountUser_ = ev["username"].toString();

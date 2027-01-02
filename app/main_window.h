@@ -38,6 +38,7 @@ Q_IMPORT_PLUGIN(QWebpPlugin)
 #include <QFormLayout>
 #include <QFrame>
 #include <QIcon>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -1057,6 +1058,10 @@ private:
     // event; link text only from the open reply).
     QJsonObject pairingLink_;
     std::function<void()> refreshPairingLinkUi_;
+    // Host pairing PIN state (last `pairingPin` event;
+    // hasPin/locked only, never the PIN itself).
+    QJsonObject pairingPin_;
+    std::function<void()> refreshPairingPinUi_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     // Host catalog runtimes the host offers (available &&

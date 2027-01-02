@@ -534,6 +534,8 @@ pub fn is_local_admin_cmd(name: &str) -> bool {
         || matches!(
             name,
             "pairingLinkOpen" | "pairingLinkClose" | "pairingLinkStatus"
+                | "pairingPinStatus" | "pairingPinSet"
+                | "pairingPinUnlock"
         )
 }
 
@@ -692,6 +694,25 @@ impl Runtime {
 
     pub fn session_count(&self) -> usize {
         self.inner.lock().unwrap().registry.sessions().count()
+    }
+
+    /// Sessions actually running (working/idle/needsYou):
+    /// stopped and archived rows restored from
+    /// sessions.json do not count. The tray status and
+    /// stop-confirm text use this -- counting restored
+    /// stopped rows told the user sessions were running
+    /// when the GUI showed none (boss 2027-01-02).
+    pub fn running_session_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .registry
+            .sessions()
+            .filter(|s| {
+                !s.is_archived()
+                    && s.status() != crate::daemon::Status::Stopped
+            })
+            .count()
     }
 
     /// Persist current session metadata, if a sessions
@@ -2432,6 +2453,9 @@ mod tests {
         .unwrap();
         let runtime = runtime_with_sessions(&path);
         assert_eq!(runtime.session_count(), 2);
+        // Restored stopped/archived rows are not running:
+        // the tray must not report them as live sessions.
+        assert_eq!(runtime.running_session_count(), 0);
         let overview = runtime.overview_value();
         assert_eq!(overview["archived"][0]["session"], "own-3");
         let row = &overview["sessions"]["own-4"];
@@ -2799,12 +2823,13 @@ mod tests {
                      "enrollmentCancel", "enrollmentConfirm",
                      "enrollmentPause", "enrollmentSignOut",
                      "pairingLinkOpen", "pairingLinkClose",
-                     "pairingLinkStatus"] {
+                     "pairingLinkStatus", "pairingPinStatus",
+                     "pairingPinSet", "pairingPinUnlock"] {
             assert!(is_local_admin_cmd(name));
             runtime.handle_command(
                 Some(gui), &json!({"cmd": name, "host": ""}));
         }
-        assert_eq!(calls.lock().unwrap().len(), 9);
+        assert_eq!(calls.lock().unwrap().len(), 12);
         assert!(drain(&rx_gui).is_empty());
         // A paired peer can never enroll/sign out this
         // machine, even with a controller installed.
@@ -2816,11 +2841,19 @@ mod tests {
             Some(peer),
             &json!({"cmd": "pairingLinkOpen", "host": ""}),
         );
+        // Nor set/unlock the host pairing PIN.
+        runtime.handle_command(
+            Some(peer),
+            &json!({"cmd": "pairingPinSet", "host": "",
+                    "pin": "135790"}),
+        );
         let events = drain(&rx_peer);
-        assert_eq!(event_names(&events), ["error", "error"]);
+        assert_eq!(event_names(&events),
+                   ["error", "error", "error"]);
         assert_eq!(events[0]["code"], "forbidden");
         assert_eq!(events[1]["code"], "forbidden");
-        assert_eq!(calls.lock().unwrap().len(), 9);
+        assert_eq!(events[2]["code"], "forbidden");
+        assert_eq!(calls.lock().unwrap().len(), 12);
         assert!(!is_enrollment_cmd("enroll"));
         assert!(!is_enrollment_cmd("createChat"));
     }

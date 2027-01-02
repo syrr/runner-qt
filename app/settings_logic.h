@@ -234,4 +234,15 @@ inline std::string pairingLinkStatusText(
         return "配对窗口未打开";
     return "未知状态（" + state + "）";
 }
+// Host pairing PIN (Settings -> 账户 -> 设备配对):
+// Runner15 pairs by PIN only, so the own host needs a
+// PIN set here. State arrives as `pairingPin` events;
+// the PIN itself is never sent back to the GUI.
+inline std::string pairingPinStatusText(
+        bool hasPin, bool locked) {
+    if (!hasPin) return "配对 PIN：未设置（Runner15 需先设置）";
+    if (locked)
+        return "配对 PIN：已设置，但已锁定（失败次数过多）";
+    return "配对 PIN：已设置";
+}
 } // namespace settings_logic
