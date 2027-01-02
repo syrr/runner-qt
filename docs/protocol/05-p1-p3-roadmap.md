@@ -10,6 +10,16 @@
 >
 > 本文是路线图与验收门槛，不是实施计划细节，更不是开工授权。尤其 P2/P3 与
 > 现行裁定冲突（见 §1.3），须 boss 重新裁定后才能动工。
+>
+> **状态更新（2027-01-02）**：P1/P2 代码已在树内
+> （`core/src/companion_host.rs`、`companion_client.rs`、`own_host.rs`、
+> `own_remote.rs`，daemon 托管 companion client、pipe 命令
+> `setRemoteBackend`），但**互操作/真机验收尚未完成**，本文的退出
+> 门槛（§3.5/§4.6）不变。两机 + Runner15 的可执行清单与自动化脚本
+> 见 06 号文档与 `scripts/p2-interop-test.ps1`；enrollment UI 为
+> 独立工作线。已知缺口（own host 无 catalog/feed/fork/terminalResume、
+> link 配对 host 侧被拒、controller 不含本地 GUI 等）以 06 §0 为准，
+> 验收结论在真机跑完前一律标未验证。
 > 依据：01–04 号文档（上游快照 `80920b65…`，2026-12-14，workspace 0.21.4）
 > 与当前 runner-qt 代码（core 0.23.59）的静态对照审计，2027-01-01。
 > 本次审计未运行代码、未做真机验证；凡标 **未查证** 者不得作为实现依据。
