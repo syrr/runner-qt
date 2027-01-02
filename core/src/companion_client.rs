@@ -355,10 +355,14 @@ pub struct CompanionClientConfig {
     pub relay_dial_timeout: Duration,
     /// Overview/attach/action request budget (02 §9: 30 s).
     pub request_timeout: Duration,
-    /// Idle time before a liveness ping (02 §9: 15 s).
+    /// Idle time before a liveness ping. Upstream client
+    /// pings every 5 s (route.rs PING_INTERVAL); pinging
+    /// only after 15 s idle risks hub/host idle reaping
+    /// on relay (boss真机 disconnect, 2027-01-02).
     pub idle_ping: Duration,
     /// Silence after a liveness ping before declaring the
-    /// channel dead (02 §9: 3 s).
+    /// channel dead (upstream PING_TIMEOUT: 10 s; 3 s was
+    /// tight enough for relay jitter to false-positive).
     pub liveness_timeout: Duration,
     /// Cap on queued outbound record bytes while credit is
     /// exhausted.
@@ -388,8 +392,8 @@ impl Default for CompanionClientConfig {
             ),
             relay_dial_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
-            idle_ping: Duration::from_secs(15),
-            liveness_timeout: Duration::from_secs(3),
+            idle_ping: Duration::from_secs(5),
+            liveness_timeout: Duration::from_secs(10),
             outbound_queue_cap: 4 * 1024 * 1024,
             input_queue_cap: 256 * 1024,
             directory_poll: None,
@@ -3428,14 +3432,63 @@ impl HostWorker {
                     .collect()
             })
             .unwrap_or_default();
+        // Diagnostic: boss真机 "连接已断开" with no reason
+        // visible (2027-01-02). Record why the channel died
+        // so local-attach.log tail identifies it (close
+        // code / liveness / protocol / route).
+        if lost_route.is_some() || !pending.is_empty() {
+            let kinds: Vec<&str> = pending
+                .iter()
+                .map(|p| match p.kind {
+                    PendingKind::Overview => "overview",
+                    PendingKind::Attach => "attach",
+                    PendingKind::Action => "action",
+                    PendingKind::Input => "input",
+                    PendingKind::Ping => "ping",
+                    PendingKind::Generic => "generic",
+                })
+                .collect();
+            crate::local::diag(&format!(
+                "companion channel_lost host={} route={} \
+                 survived={}s desired={} closing={:?} \
+                 pending=[{}] code={} err={}",
+                self.host,
+                match lost_route {
+                    Some(RouteKind::Relay) => "relay",
+                    Some(RouteKind::Lan) => "lan",
+                    Some(RouteKind::Tailscale) => "tailscale",
+                    None => "-",
+                },
+                survived.as_secs(),
+                self.desired,
+                closing_reason,
+                kinds.join(","),
+                err.code(),
+                hub::redact(&err.to_string()),
+            ));
+        }
+        // Overview/attach are replayed on reconnect
+        // (on_established resends both), so a transient
+        // drop that will retry must not surface as a
+        // user-facing "连接已断开" error. Actions are
+        // not replayed and still error; parked outcomes
+        // still error via emit_error below.
+        let will_retry = self.desired
+            && (closing_reason.is_some()
+                || matches!(
+                    reconnect_decision(&err),
+                    ReconnectDecision::Retry
+                ));
         self.close_channel();
         for pending in pending {
-            if matches!(
-                pending.kind,
-                PendingKind::Overview
-                    | PendingKind::Attach
-                    | PendingKind::Action
-            ) {
+            if matches!(pending.kind, PendingKind::Action)
+                || (!will_retry
+                    && matches!(
+                        pending.kind,
+                        PendingKind::Overview
+                            | PendingKind::Attach
+                    ))
+            {
                 self.ctx.emit(ClientEvent::Error {
                     host: Some(self.host.clone()),
                     tag: pending.tag,
@@ -5213,6 +5266,19 @@ mod tests {
         assert_eq!(tracker.samples, 2);
         tracker.reset();
         assert_eq!(tracker.ewma_ms, None);
+    }
+
+    #[test]
+    fn liveness_defaults_match_upstream_ping_cadence() {
+        // Upstream route.rs: PING_INTERVAL 5 s,
+        // PING_TIMEOUT 10 s. 15 s idle + 3 s death was
+        // tight enough to false-positive on relay.
+        let config = CompanionClientConfig::default();
+        assert_eq!(config.idle_ping, Duration::from_secs(5));
+        assert_eq!(
+            config.liveness_timeout,
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
