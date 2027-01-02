@@ -4073,7 +4073,21 @@ impl HostWorker {
         outcome: RecvOutcome,
     ) -> ClientResult<()> {
         match outcome {
-            RecvOutcome::FrameOnly => Ok(()),
+            // Fragment/credit/ping frame: still return
+            // record credit for consumed fragments. A
+            // snapshot larger than the initial credit
+            // window deadlocks otherwise: host stops
+            // mid-message, message never completes, credit
+            // never returns, pong queues behind exhausted
+            // credit and liveness kills the channel —
+            // reconnect replays attach and repeats every
+            // few seconds (boss真机 2027-01-02).
+            RecvOutcome::FrameOnly => {
+                if let Some(channel) = &mut self.channel {
+                    channel.note_processed()?;
+                }
+                Ok(())
+            }
             RecvOutcome::Latency { rtt_ms, ewma_ms } => {
                 let route = self
                     .channel

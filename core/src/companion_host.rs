@@ -1559,7 +1559,19 @@ impl Session<'_> {
             + CreditWindow::RECORD_OVERHEAD;
         let message = match self.reassembler.feed(&record) {
             Ok(Some(message)) => message,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                // Return credit for consumed fragments of
+                // an incomplete message; otherwise a
+                // message larger than the credit window
+                // deadlocks mid-fragment (same class as
+                // companion_client FrameOnly fix).
+                let cost = std::mem::take(&mut self.inbound_cost);
+                if let Some(delta) = self.sender.note_received(cost)
+                {
+                    let _ = self.sender.send_credit(io, cipher, delta);
+                }
+                return Ok(());
+            }
             Err(e) => return Err(SessionEnd::Protocol(e.to_string())),
         };
         if let Some(delta) = self.sender.note_received(self.inbound_cost) {
