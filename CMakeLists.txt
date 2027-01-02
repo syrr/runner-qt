@@ -602,3 +602,11 @@ add_test(NAME dpi-logic COMMAND dpi-logic-test)
 add_executable(runnerd-logic-test tests/runnerd_logic_test.cpp)
 target_include_directories(runnerd-logic-test PRIVATE app)
 add_test(NAME runnerd-logic COMMAND runnerd-logic-test)
+
+# Terminal launch decision: native program/args/label on
+# 本机+own daemon vs joined-command injection elsewhere.
+add_executable(terminal-launch-logic-test
+               tests/terminal_launch_logic_test.cpp)
+target_include_directories(terminal-launch-logic-test PRIVATE app)
+add_test(NAME terminal-launch-logic
+         COMMAND terminal-launch-logic-test)

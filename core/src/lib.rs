@@ -252,10 +252,20 @@ pub(crate) enum Route {
     Official,
     Own,
     Both,
+    /// Handled in this process (rq_command), never
+    /// forwarded to either daemon.
+    Local,
 }
 
 pub(crate) fn route_command(backend: state::Backend,
                             cmd: &Value) -> Route {
+    // Companion host settings persist to core state here;
+    // the own daemon reads them at (re)start via
+    // own_host::maybe_start, so forwarding would only earn
+    // an unknown-command error from whichever daemon got it.
+    if cmd["cmd"].as_str() == Some("setCompanion") {
+        return Route::Local;
+    }
     if backend != state::Backend::Own {
         return Route::Official;
     }
@@ -326,14 +336,22 @@ fn send_routed(cmd: Value) {
             send_local(cmd.clone());
             send_own(cmd);
         }
+        // setCompanion is intercepted in rq_command before
+        // routing; reaching here is a no-op by design.
+        Route::Local => {}
     }
 }
 
 fn emit_settings() {
-    let (local_enabled, backend) =
-        with_state(|s| (s.local_enabled, s.backend));
+    let (local_enabled, backend, companion_enabled,
+         companion_direct) = with_state(|s| {
+        (s.local_enabled, s.backend, s.companion_enabled,
+         s.companion_direct.clone())
+    });
     emit(json!({"event":"settings","localEnabled":local_enabled,
-                "backend":backend.as_str()}));
+                "backend":backend.as_str(),
+                "companionEnabled":companion_enabled,
+                "companionDirect":companion_direct}));
 }
 
 /// Input fast path: raw bytes end to end over the local pipe;
@@ -426,6 +444,8 @@ pub extern "C" fn rq_init(
 /// deleteArchivedSession{host,session} (local only) |
 /// markViewed{host,session} | setLocalEnabled{enabled} |
 /// setBackend{backend:"official"|"own"} |
+/// setCompanion{enabled,direct} (own companion host,
+/// persisted here, read by the own daemon at start) |
 /// setLocalPalette{palette}
 /// Host "local" is the 本机 node; any other host is a delegate
 /// computer id from the nodes event. Legacy companion commands
@@ -476,6 +496,27 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             // Fresh overview from the newly serving backend
             // (+ delegate directory, unchanged).
             send_routed(json!({"cmd":"refreshNodes","host":""}));
+        }
+        "setCompanion" => {
+            // Own companion host (Settings -> 账户): persist
+            // enabled + direct listen address in core state
+            // (authoritative for the own daemon, which reads
+            // them in own_host::maybe_start) and mirror to
+            // QSettings companion/* by Qt. Takes effect on
+            // daemon restart; nothing is started/stopped or
+            // forwarded here. Partial updates keep the
+            // absent field.
+            with_state(|s| {
+                if let Some(enabled) = cmd["enabled"].as_bool() {
+                    s.companion_enabled = enabled;
+                }
+                if let Some(direct) = cmd["direct"].as_str() {
+                    s.companion_direct =
+                        direct.trim().to_string();
+                }
+                s.save();
+            });
+            emit_settings();
         }
         "enroll" | "setDelegateEnabled" | "setDirectEnabled"
         | "setManualEndpoint" => {
@@ -599,6 +640,19 @@ mod route_tests {
                    Route::Official);
         assert_eq!(route(json!({"cmd":"refreshNodes","host":""})),
                    Route::Both);
+    }
+
+    #[test]
+    fn set_companion_is_local_on_both_backends() {
+        // Handled in lib (persist + emit_settings), never
+        // forwarded to official or own daemon.
+        for backend in [Backend::Official, Backend::Own] {
+            assert_eq!(
+                route_command(backend, &json!(
+                    {"cmd":"setCompanion","enabled":true,
+                     "direct":"0.0.0.0:41920"})),
+                Route::Local);
+        }
     }
 }
 

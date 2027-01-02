@@ -1538,9 +1538,19 @@ private:
                            int splitOrientation = -1,
                            const QString &cwdOverride = QString());
 
+    // command is the program to run ("cmd", a custom
+    // terminal's command) or empty for the host default
+    // shell; args is its raw tail ("/k init.bat"), label the
+    // custom terminal's name. On 本机 with the own daemon
+    // these go out as structured createShell
+    // program/args/label fields; official/remote keep the
+    // joined command+args injection into the default shell
+    // (terminal_launch_logic.h).
     void createTerminal(const QString &host, const QString &command,
                         int splitOrientation = -1,
-                        const QString &cwd = QString());
+                        const QString &cwd = QString(),
+                        const QString &args = QString(),
+                        const QString &label = QString());
 
     void queuePendingCreate(const QString &host, const char *kind,
                             int splitOrientation);

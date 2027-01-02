@@ -1,16 +1,33 @@
 //! Persisted RunnerQt settings. One JSON file in the per-user
 //! config dir (0600 on Unix). Never in the repo.
 //!
-//! Delegate-only: RunnerQt has no hub identity of its own, so
-//! the only persisted core setting is whether the 本机 node is
-//! shown/served. Legacy companion fields (identity, credential,
-//! pairings, routes, direct/delegate toggles) are recognised on
-//! load only so they can be stripped by migration; they are
-//! never read or used.
+//! Delegate-only: RunnerQt has no hub identity of its own in
+//! the GUI process. Persisted core settings are whether the
+//! 本机 node is shown/served, which backend serves it, and
+//! whether the own daemon's companion host (direct/relay,
+//! own_host.rs) is enabled. Legacy companion fields (identity,
+//! credential, pairings, routes, direct/delegate toggles) are
+//! recognised on load only so they can be stripped by
+//! migration; they are never read or used.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 fn default_true() -> bool { true }
+
+/// Tolerant bool: a wrong-typed hand-edited value degrades
+/// to false instead of failing the whole file (cf. Backend).
+fn de_tolerant_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where D: serde::Deserializer<'de> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+/// Tolerant string: wrong-typed values degrade to empty.
+fn de_tolerant_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where D: serde::Deserializer<'de> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().unwrap_or("").to_string())
+}
 
 /// Which daemon serves the 本机 node (own-daemon P3).
 /// `Official` (default) is the pre-existing behaviour byte
@@ -81,6 +98,18 @@ pub struct State {
     /// 本机 backend (Settings -> 账户, default official).
     #[serde(default)]
     pub backend: Backend,
+    /// Own companion host in the own daemon (Settings ->
+    /// 账户, default off = no direct listener, no relay
+    /// host loop). Read by own_host::maybe_start at daemon
+    /// start; RQ_COMPANION=1/0 overrides. Mirrored to
+    /// QSettings `companion/enabled` by Qt.
+    #[serde(default, deserialize_with = "de_tolerant_bool")]
+    pub companion_enabled: bool,
+    /// Companion direct listen address "ip:port" (empty =
+    /// relay only, no direct listener). RQ_COMPANION_DIRECT
+    /// overrides. Mirrored to QSettings `companion/direct`.
+    #[serde(default, deserialize_with = "de_tolerant_string")]
+    pub companion_direct: String,
     /// Set when the on-disk file existed but could not be read
     /// or parsed (#1): the original file must never be
     /// overwritten by a later save, so persistence is blocked
@@ -96,6 +125,8 @@ impl Default for State {
         Self {
             local_enabled: true,
             backend: Backend::Official,
+            companion_enabled: false,
+            companion_direct: String::new(),
             save_blocked: false,
             load_error: None,
         }
@@ -358,6 +389,47 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             let state = State::load_from(&path);
             assert_eq!(state.backend, Backend::Official, "{bad}");
+            assert!(!state.save_blocked, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_defaults_off_and_roundtrips() {
+        let dir = temp_dir("companion");
+        let path = dir.join("state.json");
+        // Missing file / missing keys: off, no direct
+        // listener (existing installs unchanged).
+        let state = State::load_from(&path);
+        assert!(!state.companion_enabled);
+        assert_eq!(state.companion_direct, "");
+        std::fs::write(&path, br#"{"local_enabled":true}"#)
+            .unwrap();
+        let state = State::load_from(&path);
+        assert!(!state.companion_enabled);
+        assert_eq!(state.companion_direct, "");
+        let mut state = State::load_from(&path);
+        state.companion_enabled = true;
+        state.companion_direct = "0.0.0.0:41920".into();
+        state.save_to(&path).unwrap();
+        let again = State::load_from(&path);
+        assert!(again.companion_enabled);
+        assert_eq!(again.companion_direct, "0.0.0.0:41920");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"companion_enabled\": true"),
+                "{text}");
+        assert!(text.contains(
+            "\"companion_direct\": \"0.0.0.0:41920\""), "{text}");
+        // Wrong-typed values degrade to off/empty, never a
+        // corrupt-state save block.
+        for bad in [
+            r#"{"companion_enabled":"yes","companion_direct":7}"#,
+            r#"{"companion_enabled":null,"companion_direct":null}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let state = State::load_from(&path);
+            assert!(!state.companion_enabled, "{bad}");
+            assert_eq!(state.companion_direct, "", "{bad}");
             assert!(!state.save_blocked, "{bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -1169,14 +1169,16 @@ void MainWindow::confirmPickerCwd() {
     } else if (type == "customTerminal") {
         for (const auto &t : loadCustomTerminals())
             if (t.name == payload) {
-                createTerminal(
-                    host,
-                    t.command +
-                        (t.args.isEmpty() ? "" : " " + t.args),
-                    split, cwd);
+                // Structured program/args/label: native on
+                // 本机+own daemon, joined injection elsewhere
+                // (createTerminal decides).
+                createTerminal(host, t.command, split, cwd,
+                               t.args, t.name);
                 break;
             }
     } else {
+        // Built-in terminal: payload "cmd" (native
+        // program=cmd on 本机+own) or "" (host default).
         createTerminal(host, payload, split, cwd);
     }
 }

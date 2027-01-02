@@ -2,6 +2,7 @@
 // Settings/picker/palette/tabs definitions live in their own
 // translation units (v0.23.31 split; zero behaviour change).
 #include "main_window.h"
+#include "terminal_launch_logic.h"
 static std::atomic<int> g_pendingGuiEvents{0};
 static std::atomic<qint64> g_droppedGuiEvents{0};
 
@@ -341,6 +342,13 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             QSettings mirror;
             if (mirror.value("backend/mode").toString() != backend_)
                 mirror.setValue("backend/mode", backend_);
+        }
+        if (ev.contains("companionEnabled")) {
+            QSettings mirror;
+            mirror.setValue("companion/enabled",
+                            ev["companionEnabled"].toBool(false));
+            mirror.setValue("companion/direct",
+                            ev["companionDirect"].toString());
         }
         refreshDirectTable();
         refreshSessionUi();
@@ -2665,30 +2673,67 @@ void MainWindow::createCustomAgent(const QString &host,
 void MainWindow::createTerminal(const QString &host,
                                 const QString &command,
                                 int splitOrientation,
-                                const QString &cwd) {
+                                const QString &cwd,
+                                const QString &args,
+                                const QString &label) {
+    // 本机 + own daemon launches natively via structured
+    // program/args/label (cmd /k init.bat); official and
+    // remote hosts keep the joined-command injection below
+    // exactly (terminal_launch_logic.h).
+    const terminal_launch_logic::Plan plan =
+        terminal_launch_logic::plan(
+            host.toStdString(), backend_.toStdString(),
+            command.toStdString(), args.toStdString(),
+            label.toStdString());
     create_log::write(QStringLiteral(
-        "createTerminal host=%1 command=%2")
-                          .arg(host, command.isEmpty()
-                                         ? QStringLiteral("(default)")
-                                         : command));
+        "createTerminal host=%1 command=%2 args=%3 label=%4 "
+        "native=%5")
+                          .arg(host,
+                               command.isEmpty()
+                                   ? QStringLiteral("(default)")
+                                   : command,
+                               args, label,
+                               plan.native ? "1" : "0"));
     if (!ensureConnected(host)) {
         create_log::write(QStringLiteral(
             "createTerminal aborted: not connected host=%1")
                               .arg(host));
         return;
     }
-    // StartShell cannot pick a shell; run command in the new
-    // default shell once it opens (cmd/custom script path).
-    pendingShellCommand_ = command;
-    pendingShellSession_.clear();
-    pendingShellHost_ = host;
-    pendingShellExpiry_ = QDateTime::currentMSecsSinceEpoch() + 30000;
+    if (plan.native) {
+        // No injection for this session. Clear the single
+        // pending slot so a stale command from an earlier
+        // create cannot be bound to this session when its
+        // startShell result lands (same overwrite the
+        // default-shell path always did).
+        pendingShellCommand_.clear();
+        pendingShellSession_.clear();
+        pendingShellHost_.clear();
+        pendingShellExpiry_ = 0;
+    } else {
+        // StartShell cannot pick a shell; run the joined
+        // command in the new default shell once it opens
+        // (cmd/custom script path).
+        pendingShellCommand_ =
+            QString::fromStdString(plan.pendingCommand);
+        pendingShellSession_.clear();
+        pendingShellHost_ = host;
+        pendingShellExpiry_ =
+            QDateTime::currentMSecsSinceEpoch() + 30000;
+    }
     create_log::write(QStringLiteral("send createShell host=%1").arg(host));
     queuePendingCreate(host, "startShell", splitOrientation);
     QJsonObject cmd{{"cmd", "createShell"}, {"host", host},
                     {"cols", newSessionCols()},
                     {"rows", newSessionRows()}};
     if (!cwd.isEmpty()) cmd["cwd"] = cwd;
+    if (plan.native) {
+        cmd["program"] = QString::fromStdString(plan.program);
+        if (!plan.args.empty())
+            cmd["args"] = QString::fromStdString(plan.args);
+        if (!plan.label.empty())
+            cmd["label"] = QString::fromStdString(plan.label);
+    }
     sendCommand(cmd);
 }
 

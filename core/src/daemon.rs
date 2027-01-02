@@ -49,7 +49,8 @@ const OSC_RECORD_CAP: usize = 256;
 // Presets and launch specs
 // ----------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionKind {
     Chat,
     Shell,
@@ -62,6 +63,14 @@ impl SessionKind {
             SessionKind::Shell => "shell",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "chat" => Some(SessionKind::Chat),
+            "shell" => Some(SessionKind::Shell),
+            _ => None,
+        }
+    }
 }
 
 /// How to start one preset process. `args` is the structured
@@ -69,13 +78,17 @@ impl SessionKind {
 /// terminals carry today (e.g. `/k init.bat` for program
 /// `cmd`), passed through verbatim so existing preset
 /// semantics (quoting left to the user) do not change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchSpec {
     pub program: String,
+    #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
     pub args_tail: String,
+    #[serde(default)]
     pub cwd: Option<String>,
     /// Extra environment overlaid on the daemon's own env.
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
@@ -636,6 +649,9 @@ impl Session {
     pub fn unread(&self) -> bool {
         self.unread
     }
+    pub fn unread_since(&self) -> i64 {
+        self.unread_since
+    }
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
@@ -716,6 +732,57 @@ impl Outcome {
 }
 
 // ----------------------------------------------------------------
+// Session metadata persistence (snapshot / restore)
+// ----------------------------------------------------------------
+
+/// Durable session metadata: everything needed to list a
+/// session after a daemon restart and to resume it by
+/// re-running its launch spec. Deliberately excludes the
+/// replay ring, OSC state, attach/viewed counts and exit
+/// code -- a restored session is `stopped` with an empty
+/// ring, resumable through the normal resume path. The
+/// registry only converts to/from this shape; file paths
+/// and IO live in the runtime layer
+/// (`daemon_runtime`), so the registry stays testable
+/// without a filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedSession {
+    pub id: String,
+    pub title: String,
+    pub kind: SessionKind,
+    pub runtime: String,
+    pub preset_name: String,
+    pub launch: LaunchSpec,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub unread_since: i64,
+    #[serde(default = "default_cols")]
+    pub cols: u64,
+    #[serde(default = "default_rows")]
+    pub rows: u64,
+}
+
+fn default_cols() -> u64 {
+    80
+}
+
+fn default_rows() -> u64 {
+    24
+}
+
+impl PersistedSession {
+    /// A record is restorable only with a usable id and
+    /// launch program; anything else is skipped on load
+    /// (one bad row must not lose the rest).
+    fn is_valid(&self) -> bool {
+        !self.id.trim().is_empty() && self.launch.validate().is_ok()
+    }
+}
+
+// ----------------------------------------------------------------
 // Registry
 // ----------------------------------------------------------------
 
@@ -782,6 +849,89 @@ impl Registry {
 
     pub fn sessions(&self) -> impl Iterator<Item = &Session> {
         self.order.iter().filter_map(|id| self.sessions.get(id))
+    }
+
+    /// Snapshot every session's durable metadata, in
+    /// overview (insertion) order, for the runtime layer
+    /// to persist. Running sessions snapshot too: after a
+    /// daemon restart they come back stopped/resumable
+    /// instead of vanishing from the list.
+    pub fn persisted_sessions(&self) -> Vec<PersistedSession> {
+        self.sessions()
+            .map(|s| PersistedSession {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                kind: s.kind,
+                runtime: s.runtime.clone(),
+                preset_name: s.preset_name.clone(),
+                launch: s.launch.clone(),
+                archived: s.archived,
+                unread: s.unread,
+                unread_since: s.unread_since,
+                cols: s.cols,
+                rows: s.rows,
+            })
+            .collect()
+    }
+
+    /// Restore persisted sessions as stopped rows (empty
+    /// ring, no OSC/attach/viewed state), resumable via
+    /// [`Registry::resume_session`] re-running the stored
+    /// launch spec. Invalid records and ids already in
+    /// the registry are skipped; returns how many were
+    /// restored. `next_id` is advanced past any restored
+    /// `own-<n>` id so a later create cannot collide.
+    pub fn restore_persisted(
+        &mut self,
+        records: impl IntoIterator<Item = PersistedSession>,
+    ) -> usize {
+        let mut restored = 0;
+        for record in records {
+            if !record.is_valid() || self.sessions.contains_key(&record.id) {
+                continue;
+            }
+            if let Some(n) = record
+                .id
+                .strip_prefix("own-")
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                self.next_id = self.next_id.max(n.saturating_add(1));
+            }
+            let title = if record.title.trim().is_empty() {
+                if record.preset_name.trim().is_empty() {
+                    record.runtime.clone()
+                } else {
+                    record.preset_name.clone()
+                }
+            } else {
+                record.title
+            };
+            let session = Session {
+                id: record.id.clone(),
+                title,
+                kind: record.kind,
+                runtime: record.runtime,
+                preset_name: record.preset_name,
+                launch: record.launch,
+                lifecycle: Lifecycle::Stopped,
+                archived: record.archived,
+                cols: clamp_cols(record.cols),
+                rows: clamp_rows(record.rows),
+                ring: RingBuffer::new(self.ring_cap),
+                seq: 0,
+                osc: OscTracker::default(),
+                unread: record.unread,
+                unread_since: if record.unread { record.unread_since } else { 0 },
+                viewed: false,
+                attached: 0,
+                exit_code: None,
+                spawn_tag: String::new(),
+            };
+            self.order.push(record.id.clone());
+            self.sessions.insert(record.id, session);
+            restored += 1;
+        }
+        restored
     }
 
     // ---- event constructors (existing rq shapes) ----
@@ -2195,5 +2345,119 @@ mod tests {
             }
             other => panic!("unexpected effects: {other:?}"),
         }
+    }
+
+    #[test]
+    fn persisted_round_trip_restores_stopped_resumable() {
+        let mut reg = Registry::default();
+        // Boss's custom terminal, structured fields included.
+        let outcome = reg.handle_command(&json!({
+            "cmd": "createShell", "host": "local",
+            "program": "cmd", "args": "/k init.bat",
+            "label": "init", "cwd": "D:\\Code",
+            "env": {"FOO": "bar"}, "cols": 120, "rows": 40,
+        }));
+        let shell_id = outcome.events[0]["result"]["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (chat_id, _) = create_pi(&mut reg);
+        // Chat finishes unseen (unread), then is archived;
+        // the shell keeps running at snapshot time.
+        reg.push_output_at(&chat_id, b"\x1b]7501;state=working:app=pi\x07", 100);
+        reg.push_output_at(&chat_id, b"\x1b]7501;state=idle:app=pi\x07", 200);
+        reg.archive_session(&chat_id);
+        assert!(reg.session(&chat_id).unwrap().unread());
+
+        // Round-trip through JSON exactly as the file does.
+        let snapshot = reg.persisted_sessions();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let records: Vec<PersistedSession> =
+            serde_json::from_str(&text).unwrap();
+        assert_eq!(records, snapshot);
+
+        let mut restored = Registry::default();
+        assert_eq!(restored.restore_persisted(records), 2);
+        // Order preserved; both stopped (even the one that
+        // was running), empty ring, resumable in overview.
+        let ids: Vec<&str> =
+            restored.sessions().map(|s| s.id()).collect();
+        assert_eq!(ids, [shell_id.as_str(), chat_id.as_str()]);
+        let shell = restored.session(&shell_id).unwrap();
+        assert_eq!(shell.lifecycle(), Lifecycle::Stopped);
+        assert_eq!(shell.title(), "init");
+        assert_eq!(shell.kind(), SessionKind::Shell);
+        assert_eq!(shell.runtime(), "shell");
+        assert_eq!((shell.cols(), shell.rows()), (120, 40));
+        assert_eq!(shell.launch().program, "cmd");
+        assert_eq!(shell.launch().args_tail, "/k init.bat");
+        assert_eq!(shell.launch().cwd.as_deref(), Some("D:\\Code"));
+        assert_eq!(shell.launch().env["FOO"], "bar");
+        assert_eq!(
+            restored.snapshot_event(&shell_id).unwrap()["data"],
+            ""
+        );
+        let overview = restored.overview();
+        assert_eq!(overview["sessions"][&shell_id]["status"], "stopped");
+        assert_eq!(overview["sessions"][&shell_id]["resumable"], true);
+        // Archived + unread survive.
+        let chat = restored.session(&chat_id).unwrap();
+        assert!(chat.is_archived());
+        assert!(chat.unread());
+        assert_eq!(chat.unread_since(), 200);
+        assert_eq!(overview["archived"][0]["session"], chat_id);
+        // Resume re-runs the stored launch spec verbatim.
+        let outcome = restored.resume_session(&shell_id, 120, 40);
+        match &outcome.effects[..] {
+            [Effect::Spawn { launch, cols, rows, .. }] => {
+                assert_eq!(
+                    launch.windows_command_line(),
+                    "cmd /k init.bat"
+                );
+                assert_eq!((*cols, *rows), (120, 40));
+            }
+            other => panic!("unexpected effects: {other:?}"),
+        }
+        // New creates do not collide with restored own-<n>.
+        let (new_id, _) = create_pi(&mut restored);
+        assert_ne!(new_id, shell_id);
+        assert_ne!(new_id, chat_id);
+    }
+
+    #[test]
+    fn restore_skips_invalid_and_duplicate_records() {
+        let mut reg = Registry::default();
+        let (id, _) = create_pi(&mut reg);
+        let good = reg.persisted_sessions().remove(0);
+        let mut empty_program = good.clone();
+        empty_program.id = "own-99".into();
+        empty_program.launch.program = "  ".into();
+        let mut empty_id = good.clone();
+        empty_id.id = String::new();
+        let mut fresh = Registry::default();
+        // Duplicate id, empty program and empty id are
+        // skipped; the one good record still restores.
+        assert_eq!(
+            fresh.restore_persisted([
+                good.clone(),
+                good,
+                empty_program,
+                empty_id,
+            ]),
+            1
+        );
+        assert_eq!(fresh.session(&id).unwrap().lifecycle(), Lifecycle::Stopped);
+        // Missing optional fields degrade to defaults.
+        let record: PersistedSession = serde_json::from_value(json!({
+            "id": "own-7", "title": "", "kind": "shell",
+            "runtime": "shell", "preset_name": "cmd",
+            "launch": {"program": "cmd"},
+        }))
+        .unwrap();
+        assert_eq!(fresh.restore_persisted([record]), 1);
+        let session = fresh.session("own-7").unwrap();
+        assert_eq!(session.title(), "cmd");
+        assert_eq!((session.cols(), session.rows()), (80, 24));
+        assert!(!session.is_archived() && !session.unread());
     }
 }

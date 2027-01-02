@@ -594,6 +594,108 @@ void MainWindow::openSettings(int page) {
         row->addStretch();
         dLayout->addLayout(row);
     }
+    // Companion host (own-daemon P1): the own daemon can
+    // serve this machine to other devices directly and/or
+    // via relay. Persisted in core state (authoritative
+    // for the daemon, read in own_host::maybe_start) +
+    // QSettings companion/* mirror read back here at
+    // settings build (the core settings event also carries
+    // companionEnabled/companionDirect). Default off = no
+    // listener; changes apply on daemon restart.
+    {
+        auto *heading = sectionHeading("companion host", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *companionCheck = new QCheckBox(
+            "启用自有 companion host（直连/relay）", directPage);
+        companionCheck->setChecked(
+            settings.value("companion/enabled", false).toBool());
+        auto *directRow = new QHBoxLayout;
+        auto *directLabel = new QLabel("直连地址", directPage);
+        auto *companionDirect = new QLineEdit(directPage);
+        companionDirect->setFixedWidth(
+            settings_logic::kInputWidth);
+        companionDirect->setPlaceholderText(
+            "0.0.0.0:41920（留空 = 仅 relay）");
+        companionDirect->setText(
+            settings.value("companion/direct", "").toString());
+        directRow->addWidget(directLabel);
+        directRow->addWidget(companionDirect);
+        directRow->addStretch();
+        // Loose ip:port check (empty = relay only): IPv4
+        // literal or [IPv6], port 1-65535. The daemon
+        // parses it as a socket address and logs/skips a
+        // malformed value rather than failing relay.
+        auto validDirect = [](const QString &text) {
+            QString v = text.trimmed();
+            if (v.isEmpty()) return true;
+            int colon = v.lastIndexOf(':');
+            if (colon <= 0 || colon == v.size() - 1)
+                return false;
+            QString host = v.left(colon);
+            bool ok = false;
+            int port = v.mid(colon + 1).toInt(&ok);
+            if (!ok || port < 1 || port > 65535) return false;
+            if (host.startsWith('[') && host.endsWith(']'))
+                return host.contains(':');
+            for (QChar c : host)
+                if (!c.isDigit() && c != '.') return false;
+            return host.contains('.');
+        };
+        auto saveCompanion = [this, companionCheck,
+                              companionDirect, validDirect] {
+            bool on = companionCheck->isChecked();
+            QString direct = companionDirect->text().trimmed();
+            // Never persist a half-typed invalid address
+            // (e.g. toggling the checkbox mid-edit).
+            if (!validDirect(direct))
+                direct = QSettings()
+                             .value("companion/direct", "")
+                             .toString();
+            saveSettingChecked("companion/enabled", on);
+            saveSettingChecked("companion/direct", direct);
+            sendCommand({{"cmd", "setCompanion"},
+                         {"enabled", on},
+                         {"direct", direct}});
+        };
+        connect(companionCheck, &QCheckBox::toggled, this,
+                [saveCompanion](bool) { saveCompanion(); });
+        connect(companionDirect, &QLineEdit::editingFinished,
+                this,
+                [this, companionDirect, validDirect,
+                 saveCompanion] {
+                    if (!validDirect(companionDirect->text())) {
+                        showError(
+                            "直连地址格式应为 ip:port"
+                            "（如 0.0.0.0:41920），"
+                            "留空表示仅 relay。");
+                        QSignalBlocker blocker(companionDirect);
+                        companionDirect->setText(
+                            QSettings()
+                                .value("companion/direct", "")
+                                .toString());
+                        return;
+                    }
+                    {
+                        QSignalBlocker blocker(companionDirect);
+                        companionDirect->setText(
+                            companionDirect->text().trimmed());
+                    }
+                    saveCompanion();
+                });
+        dLayout->addWidget(companionCheck);
+        dLayout->addLayout(directRow);
+        auto *note = new QLabel(
+            "默认关闭，不监听任何端口。修改在自有 daemon 重启后"
+            "生效（用上方「停止自有 daemon」停止；当前后端为自有 "
+            "daemon 时停止后会自动重启并应用新设置）。直连地址"
+            "留空 = 仅 relay，不开直连监听。环境变量 "
+            "RQ_COMPANION=1/0、RQ_COMPANION_DIRECT 可覆盖此设置。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+    }
     // runnerd management (boss 2026-12-31): process/IPC
     // status, start (exe-dir copy / official copy / upstream
     // download), takeover restart.

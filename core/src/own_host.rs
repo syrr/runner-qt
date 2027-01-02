@@ -1,8 +1,12 @@
 //! P1 wiring: adapt daemon Runtime + IdentityStore to
 //! companion_host driver; direct listener then relay host
-//! loop with reconnect. Opt-in via env until settings UI:
-//! RQ_COMPANION=1 enables, RQ_COMPANION_DIRECT=ip:port
-//! binds direct, RQ_IDENTITY_DIR overrides store dir.
+//! loop with reconnect. Opt-in via persisted settings
+//! (state companion_enabled/companion_direct, Settings ->
+//! 账户, default off); env still overrides:
+//! RQ_COMPANION=1 forces on, =0 forces off,
+//! RQ_COMPANION_DIRECT=ip:port overrides the direct
+//! address (empty clears it), RQ_IDENTITY_DIR overrides
+//! store dir.
 use crate::companion_host::*;
 use crate::daemon_runtime::Runtime;
 use crate::hub::*;
@@ -80,16 +84,47 @@ fn store_dir() -> PathBuf {
     std::env::temp_dir().join("RunnerQt")
 }
 
-/// Start companion host if RQ_COMPANION=1. Direct first
-/// (RQ_COMPANION_DIRECT), relay loop if enrolled.
+/// Resolve (enabled, direct) from persisted state with env
+/// overrides: RQ_COMPANION=1 forces on, =0 forces off (any
+/// other value falls back to state); RQ_COMPANION_DIRECT,
+/// when present, overrides the direct address (empty
+/// clears it). Empty/whitespace direct means relay only.
+fn resolve_config(state_enabled: bool, state_direct: &str,
+                  env_enabled: Option<&str>,
+                  env_direct: Option<&str>)
+    -> (bool, Option<String>) {
+    let enabled = match env_enabled {
+        Some("1") => true,
+        Some("0") => false,
+        _ => state_enabled,
+    };
+    let direct = env_direct.unwrap_or(state_direct).trim();
+    let direct = if direct.is_empty() { None }
+                 else { Some(direct.to_string()) };
+    (enabled, direct)
+}
+
+/// Start companion host if enabled in persisted state
+/// (companion_enabled, default off = no listener) or
+/// forced by RQ_COMPANION=1; =0 forces off. Direct first
+/// (companion_direct / RQ_COMPANION_DIRECT), relay loop
+/// if enrolled. Called at daemon start, so a settings
+/// change takes effect on daemon restart.
 pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
-    if std::env::var("RQ_COMPANION").ok().as_deref() != Some("1") { return; }
+    let state = crate::state::State::load();
+    let env_enabled = std::env::var("RQ_COMPANION").ok();
+    let env_direct = std::env::var("RQ_COMPANION_DIRECT").ok();
+    let (enabled, direct) = resolve_config(
+        state.companion_enabled, &state.companion_direct,
+        env_enabled.as_deref(), env_direct.as_deref());
+    if !enabled { return; }
     std::thread::spawn(move || {
-        if let Err(e) = run(runtime, stop) { eprintln!("[runner-qt companion] {e}"); }
+        if let Err(e) = run(runtime, stop, direct) { eprintln!("[runner-qt companion] {e}"); }
     });
 }
 
-fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
+       direct: Option<String>) -> Result<(), String> {
     let dir = store_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut store = IdentityStore::open_in_dir(&dir).map_err(|e| e.to_string())?;
@@ -97,16 +132,24 @@ fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) -> Result<(), String> {
     let private = *store.host_private_key().ok_or("no identity")?;
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "runner-qt".into());
     let mut config = HostConfig::new(private, hostname.clone());
-    if let Ok(addr) = std::env::var("RQ_COMPANION_DIRECT") {
-        if let Ok(sa) = addr.parse::<SocketAddr>() {
-            config.lan_endpoint = Some(Endpoint { address: sa.ip().to_string(), port: sa.port() });
+    // A malformed persisted/env direct address must not
+    // brick the relay loop: log it and serve relay only.
+    let direct_addr = direct.as_deref().and_then(|addr| {
+        match addr.parse::<SocketAddr>() {
+            Ok(sa) => Some(sa),
+            Err(e) => {
+                eprintln!("[runner-qt companion] bad direct {addr}: {e}");
+                None
+            }
         }
+    });
+    if let Some(sa) = direct_addr {
+        config.lan_endpoint = Some(Endpoint { address: sa.ip().to_string(), port: sa.port() });
     }
     let store = Arc::new(Mutex::new(store));
     let driver = HostDriver::new(config, Arc::new(RuntimeBackend { runtime }),
         Arc::new(StoreTrust { store: store.clone() }), stop.clone());
-    if let Ok(addr) = std::env::var("RQ_COMPANION_DIRECT") {
-        let sa: SocketAddr = addr.parse().map_err(|e| format!("{e}"))?;
+    if let Some(sa) = direct_addr {
         spawn_direct_listener(sa, driver.clone(), stop.clone()).map_err(|e| e.to_string())?;
         eprintln!("[runner-qt companion] direct {sa}");
     }
@@ -174,4 +217,37 @@ pub fn enroll(store: &mut IdentityStore, origin: &Origin, host: &HostInfo,
         }
     }
     Err("enrollment timed out".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_config;
+
+    #[test]
+    fn state_defaults_off_env_overrides() {
+        // Default persisted state: off, no direct.
+        assert_eq!(resolve_config(false, "", None, None),
+                   (false, None));
+        // Persisted on + direct.
+        assert_eq!(
+            resolve_config(true, "0.0.0.0:41920", None, None),
+            (true, Some("0.0.0.0:41920".to_string())));
+        // Env forces on/off regardless of state.
+        assert_eq!(resolve_config(false, "", Some("1"), None),
+                   (true, None));
+        assert_eq!(
+            resolve_config(true, "0.0.0.0:41920", Some("0"), None),
+            (false, Some("0.0.0.0:41920".to_string())));
+        // Unknown env value falls back to state.
+        assert_eq!(resolve_config(true, "", Some("yes"), None),
+                   (true, None));
+        // Env direct overrides state; empty env clears it.
+        assert_eq!(
+            resolve_config(true, "0.0.0.0:41920", None,
+                           Some("127.0.0.1:1")),
+            (true, Some("127.0.0.1:1".to_string())));
+        assert_eq!(
+            resolve_config(true, "0.0.0.0:41920", None, Some("")),
+            (true, None));
+    }
 }

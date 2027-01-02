@@ -65,6 +65,17 @@
 //!   already emitted `closed`) is not reported twice and
 //!   a restart's old reader/watcher cannot pollute or
 //!   stop the new generation.
+//! * Session metadata persists to a JSON file
+//!   (`DaemonConfig::sessions_file`, default
+//!   `sessions.json` beside the identity store, env
+//!   `RQ_SESSIONS_FILE` overrides): loaded at
+//!   [`Runtime`] start as stopped/resumable rows and
+//!   rewritten atomically (tmp + rename) after every
+//!   session mutation, so a daemon restart keeps the
+//!   session list (title/kind/preset/launch spec/
+//!   archived/unread/size; no replay ring). A corrupt
+//!   file is quarantined aside, never silently
+//!   overwritten, and never blocks startup.
 //! * Events: `overview` / `status` / `closed` / `resized`
 //!   broadcast to every connected client; `output` goes
 //!   to the clients attached to that session;
@@ -92,7 +103,7 @@
 //! the staticlib -- and `app/main.cpp` branches on
 //! `--daemon` / `--daemon-stop` before `QApplication`.
 
-use crate::daemon::{Effect, Outcome, Preset, Registry, DEFAULT_RING_CAP};
+use crate::daemon::{Effect, Outcome, PersistedSession, Preset, Registry, DEFAULT_RING_CAP};
 #[cfg(windows)]
 use crate::daemon_platform::PipeServer;
 use crate::daemon_platform::{
@@ -102,6 +113,7 @@ use crate::daemon_platform::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -146,7 +158,8 @@ const MAX_ACCEPT_ERRORS: u32 = 10;
 /// Daemon configuration. Defaults: per-user pipe name,
 /// host `local`, registry ring cap, no extra presets
 /// (the registry pre-registers `pi` and `cmd`), crate
-/// version.
+/// version, session metadata persisted to
+/// [`default_sessions_file`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub pipe_name: String,
@@ -154,6 +167,11 @@ pub struct DaemonConfig {
     pub ring_cap: usize,
     pub presets: Vec<Preset>,
     pub version: String,
+    /// Session-metadata JSON file loaded at [`Runtime`]
+    /// start and rewritten after session mutations.
+    /// `None` disables persistence (tests, embedders
+    /// that keep sessions purely in memory).
+    pub sessions_file: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -164,6 +182,7 @@ impl Default for DaemonConfig {
             ring_cap: DEFAULT_RING_CAP,
             presets: Vec::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            sessions_file: Some(default_sessions_file()),
         }
     }
 }
@@ -177,6 +196,173 @@ impl DaemonConfig {
         self.pipe_name = pipe_name.into();
         self
     }
+
+    pub fn with_sessions_file(mut self, sessions_file: Option<PathBuf>) -> Self {
+        self.sessions_file = sessions_file;
+        self
+    }
+}
+
+/// Default session-metadata file: `RQ_SESSIONS_FILE`
+/// when set (non-empty), else `sessions.json` in the
+/// identity-store directory -- `RQ_IDENTITY_DIR`, else
+/// `%APPDATA%\RunnerQt` on Windows, else
+/// `<temp>\RunnerQt` -- mirroring `own_host::store_dir`.
+pub fn default_sessions_file() -> PathBuf {
+    resolve_sessions_file(
+        std::env::var("RQ_SESSIONS_FILE").ok(),
+        std::env::var("RQ_IDENTITY_DIR").ok(),
+        std::env::var("APPDATA").ok(),
+    )
+}
+
+fn resolve_sessions_file(
+    file_override: Option<String>,
+    identity_dir: Option<String>,
+    appdata: Option<String>,
+) -> PathBuf {
+    if let Some(file) = file_override.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(file);
+    }
+    if let Some(dir) = identity_dir.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir).join("sessions.json");
+    }
+    let _ = &appdata; // only consulted on Windows below
+    #[cfg(windows)]
+    if let Some(dir) = appdata.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir).join("RunnerQt").join("sessions.json");
+    }
+    std::env::temp_dir().join("RunnerQt").join("sessions.json")
+}
+
+// ---- session metadata file ----
+
+const SESSIONS_FORMAT: &str = "runner-qt-sessions";
+const SESSIONS_VERSION: u64 = 1;
+
+struct SessionStore {
+    path: PathBuf,
+    /// The existing file could not be read or quarantined;
+    /// saves are skipped rather than overwriting data we
+    /// could not parse (it may be recoverable by hand).
+    blocked: bool,
+}
+
+/// Load persisted sessions. Missing file = empty list.
+/// Anything unreadable/corrupt is logged and either
+/// quarantined aside (`sessions.json.corrupt-<ts>`,
+/// after which saves may create a fresh file) or, when
+/// quarantine itself fails, left untouched with saves
+/// blocked. Never fails startup.
+fn load_sessions(path: &Path) -> (Vec<PersistedSession>, bool) {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(e) => {
+            eprintln!(
+                "[runner-qt daemon] cannot read sessions file {}: {e}; \
+                 persistence disabled for this run",
+                path.display()
+            );
+            return (Vec::new(), true);
+        }
+    };
+    match parse_sessions(&data) {
+        Ok(records) => (records, false),
+        Err(reason) => {
+            eprintln!(
+                "[runner-qt daemon] sessions file {} is corrupt ({reason})",
+                path.display()
+            );
+            let quarantine = PathBuf::from(format!(
+                "{}.corrupt-{}",
+                path.display(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            match std::fs::rename(path, &quarantine) {
+                Ok(()) => {
+                    eprintln!(
+                        "[runner-qt daemon] quarantined corrupt sessions \
+                         file to {}",
+                        quarantine.display()
+                    );
+                    (Vec::new(), false)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[runner-qt daemon] cannot quarantine sessions \
+                         file ({e}); persistence disabled for this run"
+                    );
+                    (Vec::new(), true)
+                }
+            }
+        }
+    }
+}
+
+fn parse_sessions(data: &[u8]) -> Result<Vec<PersistedSession>, String> {
+    let value: Value =
+        serde_json::from_slice(data).map_err(|e| format!("invalid JSON: {e}"))?;
+    // Envelope {"format","version","sessions":[...]}; a
+    // bare array is accepted too (hand-written files).
+    let sessions = match &value {
+        Value::Array(_) => value.clone(),
+        Value::Object(map) => {
+            if let Some(format) = map.get("format").and_then(Value::as_str) {
+                if format != SESSIONS_FORMAT {
+                    return Err(format!("unknown format {format:?}"));
+                }
+            }
+            if let Some(version) = map.get("version").and_then(Value::as_u64) {
+                if version > SESSIONS_VERSION {
+                    return Err(format!("unsupported version {version}"));
+                }
+            }
+            map.get("sessions")
+                .cloned()
+                .ok_or_else(|| "missing sessions array".to_string())?
+        }
+        _ => return Err("top level is not an object or array".to_string()),
+    };
+    serde_json::from_value(sessions).map_err(|e| format!("invalid session record: {e}"))
+}
+
+/// Rewrite the sessions file atomically: write a temp
+/// file in the same directory, fsync, rename over the
+/// target (std rename replaces on Windows too), so a
+/// crash mid-save leaves either the old or the new
+/// complete file, never a torn one.
+fn save_sessions(path: &Path, records: &[PersistedSession]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = serde_json::to_string_pretty(&json!({
+        "format": SESSIONS_FORMAT,
+        "version": SESSIONS_VERSION,
+        "sessions": records,
+    }))
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    text.push('\n');
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp-{}-{}",
+        path.display(),
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = || -> io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    if let Err(e) = write_tmp().and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// One connected client's identity inside the runtime.
@@ -303,6 +489,19 @@ pub struct Runtime {
     config: DaemonConfig,
     inner: Mutex<Inner>,
     stop: Arc<AtomicBool>,
+    store: Option<SessionStore>,
+    /// Serializes snapshot+write so concurrent mutations
+    /// (client threads, exit watchers) cannot land an
+    /// older snapshot over a newer one. Always taken
+    /// before `inner`, never while holding it.
+    save_lock: Mutex<()>,
+    /// This runtime has saved at least once (i.e. it
+    /// mutated sessions). Gates the final shutdown
+    /// snapshot: a second daemon that loaded the file,
+    /// failed to bind and exits through `shutdown` must
+    /// not overwrite the running daemon's newer file
+    /// with its stale load.
+    sessions_dirty: AtomicBool,
 }
 
 impl Runtime {
@@ -327,6 +526,20 @@ impl Runtime {
                 .register_preset(preset.clone())
                 .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
         }
+        // Restore persisted sessions as stopped/resumable
+        // rows. After validation above, so a rejected
+        // config never touches (or quarantines) the file.
+        let store = config.sessions_file.clone().map(|path| {
+            let (records, blocked) = load_sessions(&path);
+            let restored = registry.restore_persisted(records);
+            if restored > 0 {
+                eprintln!(
+                    "[runner-qt daemon] restored {restored} session(s) from {}",
+                    path.display()
+                );
+            }
+            SessionStore { path, blocked }
+        });
         Ok(Arc::new(Self {
             config,
             inner: Mutex::new(Inner {
@@ -337,6 +550,9 @@ impl Runtime {
                 shutting_down: false,
             }),
             stop,
+            store,
+            save_lock: Mutex::new(()),
+            sessions_dirty: AtomicBool::new(false),
         }))
     }
 
@@ -377,6 +593,38 @@ impl Runtime {
 
     pub fn session_count(&self) -> usize {
         self.inner.lock().unwrap().registry.sessions().count()
+    }
+
+    /// Persist current session metadata, if a sessions
+    /// file is configured and not blocked by a corrupt
+    /// load. Best-effort: a save failure is logged, never
+    /// fails the command that triggered it (the in-memory
+    /// registry stays authoritative for this run). Must
+    /// not be called while holding `inner`.
+    fn persist_sessions(&self) {
+        let Some(store) = &self.store else { return };
+        if store.blocked {
+            return;
+        }
+        let _guard = self.save_lock.lock().unwrap();
+        let records = self.inner.lock().unwrap().registry.persisted_sessions();
+        match save_sessions(&store.path, &records) {
+            Ok(()) => self.sessions_dirty.store(true, Ordering::Relaxed),
+            Err(e) => eprintln!(
+                "[runner-qt daemon] cannot save sessions file {}: {e}",
+                store.path.display()
+            ),
+        }
+    }
+
+    /// Final snapshot on shutdown, only when this
+    /// runtime actually mutated sessions (see
+    /// `sessions_dirty`); catches hook-less changes
+    /// such as resize cols/rows since the last save.
+    fn persist_sessions_on_shutdown(&self) {
+        if self.sessions_dirty.load(Ordering::Relaxed) {
+            self.persist_sessions();
+        }
     }
 
     // ---- client registration ----
@@ -576,6 +824,10 @@ impl Runtime {
                 let mut inner = self.inner.lock().unwrap();
                 inner.shutting_down = true;
             }
+            // Final metadata snapshot before stopping, so
+            // the next daemon start lists these sessions
+            // (stopped/resumable) instead of losing them.
+            self.persist_sessions_on_shutdown();
             // Queue the reply *before* setting the stop
             // flag: the accept loop wakes on the flag and
             // its shutdown drains the client table, which
@@ -673,7 +925,33 @@ impl Runtime {
             return false;
         }
 
+        // Session mutations persist before their events
+        // route, so an overview/result the GUI acts on
+        // implies the file already matches. An errored
+        // command changed nothing and does not rewrite
+        // the file; a spawn failure in `deferred` still
+        // persists (the row exists, stopped/resumable).
+        let mutating = matches!(
+            name.as_str(),
+            "createChat"
+                | "createShell"
+                | "stopSession"
+                | "resumeSession"
+                | "restartSession"
+                | "deleteChat"
+                | "archiveSession"
+                | "unarchiveSession"
+                | "deleteArchivedSession"
+                | "deleteArchived"
+                | "renameChat"
+                | "renameSession"
+                | "markViewed"
+        );
+        let errored = outcome.events.iter().any(|e| e["event"] == "error");
         let deferred = self.execute_effects(outcome.effects);
+        if mutating && !errored {
+            self.persist_sessions();
+        }
         self.route_outcome(origin, outcome.events);
         for outcome in deferred {
             self.route_outcome(origin, outcome.events);
@@ -765,8 +1043,15 @@ impl Runtime {
         let child = match PtyChild::spawn(launch, cols, rows) {
             Ok(child) => Arc::new(child),
             Err(e) => {
-                let mut inner = self.inner.lock().unwrap();
-                return Some(inner.registry.spawn_failed(session, &e.to_string()));
+                let outcome = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.registry.spawn_failed(session, &e.to_string())
+                };
+                // Exit-like transition (row now stopped):
+                // persist even if a future caller spawns
+                // outside handle_command's mutation hook.
+                self.persist_sessions();
+                return Some(outcome);
             }
         };
         let (input_tx, input_rx) = sync_channel::<Vec<u8>>(INPUT_QUEUE_CAP);
@@ -831,6 +1116,18 @@ impl Runtime {
                                     Outcome::default()
                                 }
                             };
+                            // Status/unread transitions only
+                            // (overview/status events), never
+                            // per output chunk: an unseen
+                            // completion's unread flag must
+                            // survive a daemon restart too.
+                            if outcome
+                                .events
+                                .iter()
+                                .any(|e| matches!(e["event"].as_str(), Some("status" | "overview")))
+                            {
+                                runtime.persist_sessions();
+                            }
                             runtime.route_outcome(None, outcome.events);
                         }
                     }
@@ -878,6 +1175,9 @@ impl Runtime {
                     }
                 };
                 if let Some(outcome) = outcome {
+                    // Process exit: stopped (+ maybe unread)
+                    // is durable before clients see `closed`.
+                    runtime.persist_sessions();
                     runtime.route_outcome(None, outcome.events);
                 }
             });
@@ -907,6 +1207,9 @@ impl Runtime {
     /// gone), so nothing outlives the process exit that
     /// normally follows.
     pub fn shutdown(&self) {
+        // Snapshot before killing: sessions list again
+        // (stopped/resumable) on the next daemon start.
+        self.persist_sessions_on_shutdown();
         let (children, clients) = {
             let mut inner = self.inner.lock().unwrap();
             inner.shutting_down = true;
@@ -1252,8 +1555,38 @@ mod tests {
     use std::sync::Condvar;
 
     fn test_runtime() -> Arc<Runtime> {
-        Runtime::new(DaemonConfig::default().with_pipe_name(r"\\.\pipe\syrr.RunnerQt.daemon.test"))
-            .unwrap()
+        // Persistence off: unit tests must not read or
+        // rewrite the developer's real sessions.json.
+        Runtime::new(
+            DaemonConfig::default()
+                .with_pipe_name(r"\\.\pipe\syrr.RunnerQt.daemon.test")
+                .with_sessions_file(None),
+        )
+        .unwrap()
+    }
+
+    fn sessions_test_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "runner-qt-sessions-test-{}-{tag}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn runtime_with_sessions(path: &Path) -> Arc<Runtime> {
+        Runtime::new(
+            DaemonConfig::default()
+                .with_pipe_name(r"\\.\pipe\syrr.RunnerQt.daemon.test")
+                .with_sessions_file(Some(path.to_path_buf())),
+        )
+        .unwrap()
+    }
+
+    fn read_sessions_file(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
     fn drain(rx: &Receiver<Arc<Vec<u8>>>) -> Vec<Value> {
@@ -1456,6 +1789,249 @@ mod tests {
         assert_eq!(events[0]["code"], "shuttingDown");
         runtime.shutdown();
         assert_eq!(runtime.client_count(), 0);
+    }
+
+    #[test]
+    fn sessions_file_path_resolution() {
+        // Env override wins verbatim; empty means unset.
+        assert_eq!(
+            resolve_sessions_file(
+                Some("/tmp/x/s.json".into()),
+                Some("/tmp/id".into()),
+                Some("/tmp/app".into())
+            ),
+            PathBuf::from("/tmp/x/s.json")
+        );
+        assert_eq!(
+            resolve_sessions_file(Some("  ".into()), Some("/tmp/id".into()), None),
+            PathBuf::from("/tmp/id").join("sessions.json")
+        );
+        // No override/identity dir: RunnerQt dir under
+        // APPDATA (Windows) or temp (elsewhere).
+        let fallback = resolve_sessions_file(None, None, Some("/tmp/app".into()));
+        assert!(fallback.ends_with("sessions.json"));
+        assert!(fallback
+            .parent()
+            .unwrap()
+            .ends_with("RunnerQt"));
+    }
+
+    #[test]
+    fn sessions_persist_and_restore_across_runtimes() {
+        let dir = sessions_test_dir("round-trip");
+        // Parent dir does not exist yet: first save creates it.
+        let path = dir.join("nested").join("sessions.json");
+        let session_id;
+        {
+            let runtime = runtime_with_sessions(&path);
+            assert_eq!(runtime.session_count(), 0);
+            assert!(!path.exists(), "load must not create the file");
+            let (a, rx_a) = runtime.register_client("a", None).unwrap();
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "createShell", "host": "local",
+                        "program": "cmd", "args": "/k init.bat",
+                        "label": "init",
+                        "cwd": dir.to_string_lossy(),
+                        "env": {"FOO": "bar"},
+                        "cols": 120, "rows": 40}),
+            );
+            let events = drain(&rx_a);
+            session_id = events[0]["result"]["session"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // Create already persisted (spawn outcome --
+            // success on Windows, failure elsewhere -- does
+            // not matter: the row is durable either way).
+            let file = read_sessions_file(&path);
+            assert_eq!(file["format"], SESSIONS_FORMAT);
+            assert_eq!(file["version"], SESSIONS_VERSION);
+            let row = &file["sessions"][0];
+            assert_eq!(row["id"], session_id);
+            assert_eq!(row["title"], "init");
+            assert_eq!(row["kind"], "shell");
+            assert_eq!(row["runtime"], "shell");
+            assert_eq!(row["launch"]["program"], "cmd");
+            assert_eq!(row["launch"]["args_tail"], "/k init.bat");
+            assert_eq!(row["launch"]["env"]["FOO"], "bar");
+            assert_eq!(row["archived"], false);
+            assert_eq!((row["cols"].as_u64(), row["rows"].as_u64()), (Some(120), Some(40)));
+
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "renameSession", "host": "local",
+                        "session": session_id, "name": "init2"}),
+            );
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "archiveSession", "host": "local",
+                        "session": session_id}),
+            );
+            drain(&rx_a);
+            let row = &read_sessions_file(&path)["sessions"][0];
+            assert_eq!(row["title"], "init2");
+            assert_eq!(row["archived"], true);
+            runtime.shutdown();
+        }
+        // "Daemon restart": a fresh runtime lists the
+        // session again, archived and stopped.
+        {
+            let runtime = runtime_with_sessions(&path);
+            assert_eq!(runtime.session_count(), 1);
+            let overview = runtime.overview_value();
+            assert_eq!(overview["archived"][0]["session"], session_id);
+            assert_eq!(overview["archived"][0]["title"], "init2");
+            {
+                let inner = runtime.inner.lock().unwrap();
+                let session = inner.registry.session(&session_id).unwrap();
+                assert_eq!(
+                    session.lifecycle(),
+                    crate::daemon::Lifecycle::Stopped
+                );
+                assert_eq!(
+                    session.launch().windows_command_line(),
+                    "cmd /k init.bat"
+                );
+            }
+            let (a, rx_a) = runtime.register_client("a", None).unwrap();
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "unarchiveSession", "host": "local",
+                        "session": session_id}),
+            );
+            assert_eq!(
+                read_sessions_file(&path)["sessions"][0]["archived"],
+                false
+            );
+            let overview = runtime.overview_value();
+            assert_eq!(
+                overview["sessions"][&session_id]["status"],
+                "stopped"
+            );
+            assert_eq!(
+                overview["sessions"][&session_id]["resumable"],
+                true
+            );
+            // Resume re-runs the launch spec (spawns on
+            // Windows, spawn-fails elsewhere), stop, then
+            // deleteChat removes the shell row for good.
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "resumeSession", "host": "local",
+                        "session": session_id, "cols": 120, "rows": 40}),
+            );
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "stopSession", "host": "local",
+                        "session": session_id}),
+            );
+            runtime.handle_command(
+                Some(a),
+                &json!({"cmd": "deleteChat", "host": "local",
+                        "session": session_id, "kind": "shell"}),
+            );
+            drain(&rx_a);
+            assert_eq!(runtime.session_count(), 0);
+            assert_eq!(read_sessions_file(&path)["sessions"], json!([]));
+            runtime.shutdown();
+        }
+        // No temp files left behind by atomic saves.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sessions_file_quarantined_not_overwritten() {
+        let dir = sessions_test_dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let runtime = runtime_with_sessions(&path);
+        // Startup survives, list empty, original moved aside
+        // byte-for-byte instead of being overwritten.
+        assert_eq!(runtime.session_count(), 0);
+        assert!(!path.exists());
+        let quarantined: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".corrupt-")
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), b"{not json");
+        // First successful mutation writes a fresh valid file.
+        runtime.handle_command(
+            None,
+            &json!({"cmd": "createShell", "host": "local",
+                    "program": "runner-qt-nonexistent-xyz-123"}),
+        );
+        let file = read_sessions_file(&path);
+        assert_eq!(file["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&quarantined[0]).unwrap(), b"{not json");
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handwritten_sessions_file_restores_archived_unread_stopped() {
+        let dir = sessions_test_dir("handwritten");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "format": SESSIONS_FORMAT, "version": 1,
+                "sessions": [
+                    {"id": "own-3", "title": "init", "kind": "shell",
+                     "runtime": "shell", "preset_name": "cmd",
+                     "launch": {"program": "cmd", "args": [],
+                                "args_tail": "/k init.bat",
+                                "cwd": "D:\\Code", "env": {}},
+                     "archived": true, "unread": true,
+                     "unread_since": 1234, "cols": 100, "rows": 30},
+                    {"id": "own-4", "title": "pi", "kind": "chat",
+                     "runtime": "pi", "preset_name": "pi",
+                     "launch": {"program": "pi"},
+                     "archived": false, "unread": true,
+                     "unread_since": 5678, "cols": 80, "rows": 24},
+                    // Invalid row is skipped, not fatal.
+                    {"id": "", "title": "bad", "kind": "shell",
+                     "runtime": "shell", "preset_name": "cmd",
+                     "launch": {"program": "cmd"}},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let runtime = runtime_with_sessions(&path);
+        assert_eq!(runtime.session_count(), 2);
+        let overview = runtime.overview_value();
+        assert_eq!(overview["archived"][0]["session"], "own-3");
+        let row = &overview["sessions"]["own-4"];
+        assert_eq!(row["status"], "stopped");
+        assert_eq!(row["resumable"], true);
+        assert_eq!(row["unread"], true);
+        assert_eq!(row["unreadSince"], 5678);
+        // Loading alone does not rewrite the file.
+        assert_eq!(
+            read_sessions_file(&path)["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(windows))]
