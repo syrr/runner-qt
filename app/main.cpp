@@ -4307,6 +4307,12 @@ static void eventCallback(const char *json, void *ctx) {
 }
 
 int main(int argc, char *argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--daemon") == 0)
+            return rq_daemon_main();
+        if (qstrcmp(argv[i], "--daemon-stop") == 0)
+            return rq_daemon_stop();
+    }
     QElapsedTimer startupTimer;
     startupTimer.start();
     QApplication app(argc, argv);

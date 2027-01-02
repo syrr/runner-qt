@@ -20,6 +20,8 @@ const char *rq_core_version(void);
  * resized, closed, closing, result, error. */
 typedef void (*rq_event_callback)(const char *json, void *ctx);
 void rq_init(rq_event_callback callback, void *ctx);
+int32_t rq_daemon_main(void);
+int32_t rq_daemon_stop(void);
 
 /* One JSON command object: {"cmd": "...", ...}. Commands:
  * refreshNodes, connect{host,name}, pair{host,name,pin},

@@ -540,6 +540,7 @@ inline constexpr int kPickerPinnedRole = Qt::UserRole + 23;
 inline constexpr int kPickerCountRole = Qt::UserRole + 24; // node session count
 inline constexpr int kPickerFirstNodeRole = Qt::UserRole + 25; // no top divider
 inline constexpr int kPickerOpenGroupRole = Qt::UserRole + 26; // duplicate row in 已打开 section
+inline constexpr int kPickerSectionRole = Qt::UserRole + 27; // section identity: archived|stopped
 
 class PickerDelegate : public QStyledItemDelegate {
 public:
@@ -1143,9 +1144,11 @@ private:
     // new-session panel grouped by node （智能体 / 终端）.
     enum PickerMode { PickerSessions, PickerNew };
     PickerMode pickerMode_ = PickerSessions;
-    // Hosts whose 已归档 section is expanded in the picker;
-    // collapsed by default, search always shows matches.
+    // Hosts whose 已归档 / 已停止 section is expanded in the
+    // picker; collapsed by default, search always shows
+    // matches.
     QSet<QString> pickerArchivedExpanded_;
+    QSet<QString> pickerStoppedExpanded_;
     Qt::Orientation pickerSplitOrientation_ = Qt::Horizontal;
     // Submitted create/restore requests awaiting results
     // (#4): split intent is bound to the actual request

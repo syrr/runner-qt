@@ -19,6 +19,8 @@ pub mod crypto;
 pub mod daemon_platform;
 #[allow(dead_code)]
 pub mod transport;
+#[allow(dead_code)]
+pub mod daemon_runtime;
 mod local;
 pub use local::term;
 mod state;

@@ -230,10 +230,23 @@ inline int pickSessionIndex(const std::vector<SessionState> &sessions) {
 
 namespace picker_logic {
 // Archived sessions are collapsed by default in the picker
-// (boss 2026-12-25); a non-empty search always shows matching
-// archived rows so they stay findable without expanding first.
-inline bool archivedRowsVisible(bool expanded, bool searching) {
+// (boss 2026-12-25), and stopped sessions fold the same way
+// (2027-01-02); a non-empty search always shows matching rows
+// of a collapsed section so they stay findable without
+// expanding first.
+inline bool collapsedRowsVisible(bool expanded, bool searching) {
     return expanded || searching;
+}
+
+// Which sessions fold into a node's 已停止 section: stopped
+// direct sessions that are not open. An open stopped session
+// stays listed (it is in 已打开 and repeats under its node
+// like any open session), and mission members stay under
+// their mission, whose grouping is their context.
+inline bool foldsIntoStoppedSection(const std::string &status,
+                                    bool open,
+                                    bool missionMember) {
+    return status == "stopped" && !open && !missionMember;
 }
 
 // K-panel filter syntax (boss 2027-01-01): whitespace-separated

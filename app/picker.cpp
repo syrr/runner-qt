@@ -216,7 +216,8 @@ void MainWindow::refreshPicker() {
                  cur.data(kPickerSessionRole).toString() + "|" +
                  cur.data(kPickerMissionRole).toString() + "|" +
                  cur.data(kPickerAskRole).toString() + "|" +
-                 QString::number(cur.data(kPickerOpenGroupRole).toBool());
+                 QString::number(cur.data(kPickerOpenGroupRole).toBool()) +
+                 "|" + cur.data(kPickerSectionRole).toString();
     pickerModel_->clear();
     // @node terms filter by node, other terms by session
     // text, any order (boss 2027-01-01).
@@ -237,11 +238,16 @@ void MainWindow::refreshPicker() {
         return termsMatch(filter.textTerms, hay);
     };
     auto chatHay = [this](const ChatInfo &chat, const QString &node) {
+        // Stopped rows fold away by default, so the status
+        // word itself must be searchable (like 已归档 below).
         return chat.title + " " +
                displayTitle(chat.host, chat.session, chat.title) +
                " " + chat.project + " " + chat.cwd +
                " " + chat.runtime + " " + chat.missionTitle +
-               " @" + chat.handle + " " + node;
+               " @" + chat.handle + " " + node +
+               (chat.status == "stopped"
+                    ? QStringLiteral(" 已停止 stopped")
+                    : QString());
     };
     int sessionCount = 0;
     bool firstNode = true;
@@ -342,6 +348,41 @@ void MainWindow::refreshPicker() {
         row->setEditable(false);
         pickerModel_->appendRow(row);
     };
+    // Collapsed section under a node （已停止 / 已归档）: the
+    // header row toggles expansion per host, and searching
+    // always shows matching rows (collapsedRowsVisible).
+    auto addCollapsedSection =
+        [&](const QString &id, const QString &nodeName,
+            const QString &section, const QString &label,
+            const QVector<ChatInfo> &rows,
+            const QSet<QString> &expandedHosts,
+            const QString &tip) {
+            if (rows.isEmpty()) return;
+            bool searching = !query.isEmpty();
+            bool expanded = picker_logic::collapsedRowsVisible(
+                expandedHosts.contains(id), searching);
+            auto *header = new QStandardItem(
+                QStringLiteral("%1 %2（%3）")
+                    .arg(expanded ? QStringLiteral("▾")
+                                  : QStringLiteral("▸"),
+                         label)
+                    .arg(rows.size()));
+            header->setData("section", kPickerKindRole);
+            header->setData(id, kPickerHostRole);
+            header->setData(section, kPickerSectionRole);
+            header->setData(searching
+                                ? QStringLiteral("搜索结果")
+                                : expanded
+                                      ? QStringLiteral("点击折叠")
+                                      : QStringLiteral("点击展开"),
+                            kPickerHintRole);
+            header->setToolTip(tip);
+            header->setEditable(false);
+            pickerModel_->appendRow(header);
+            if (expanded)
+                for (const ChatInfo &chat : rows)
+                    addChatRow(chat, nodeName);
+        };
     // 已打开 group (boss 2026-12-26): every open pane, tab
     // order, above the node groups; rows repeat under their
     // node below. Hint carries the node name here.
@@ -462,14 +503,26 @@ void MainWindow::refreshPicker() {
         nodeRow->setEditable(false);
         pickerModel_->appendRow(nodeRow);
         // Node group order (boss 2026-12-26): 已打开 first,
-        // then status order (idle etc.), archived collapsed
-        // below. stable_sort keeps status order inside bands.
+        // then status order (idle etc.); unopened stopped
+        // sessions fold into a collapsed 已停止 section below
+        // the missions, archived collapsed below that.
+        // stable_sort keeps status order inside bands.
         std::stable_sort(direct.begin(), direct.end(),
                          [this](const ChatInfo &a, const ChatInfo &b) {
                              return paneFor(a.host, a.session) &&
                                     !paneFor(b.host, b.session);
                          });
-        for (const ChatInfo &chat : direct) addChatRow(chat, name);
+        QVector<ChatInfo> listedDirect, stoppedDirect;
+        for (const ChatInfo &chat : direct)
+            if (picker_logic::foldsIntoStoppedSection(
+                    chat.status.toStdString(),
+                    paneFor(chat.host, chat.session) != nullptr,
+                    chat.isMissionMember()))
+                stoppedDirect.append(chat);
+            else
+                listedDirect.append(chat);
+        for (const ChatInfo &chat : listedDirect)
+            addChatRow(chat, name);
         for (const MissionRows &rows : missionRows) {
             const MissionInfo &mission = rows.mission;
             auto *header = new QStandardItem(
@@ -518,34 +571,22 @@ void MainWindow::refreshPicker() {
             for (const ChatInfo &chat : rows.members)
                 addChatRow(chat, name);
         }
-        if (!shownArchived.isEmpty()) {
-            // Collapsed by default (boss 2026-12-25); searching
-            // always shows matching archived rows.
-            bool searching = !query.isEmpty();
-            bool expanded = picker_logic::archivedRowsVisible(
-                pickerArchivedExpanded_.contains(id), searching);
-            auto *section = new QStandardItem(
-                QStringLiteral("%1 已归档（%2）")
-                    .arg(expanded ? QStringLiteral("▾")
-                                  : QStringLiteral("▸"))
-                    .arg(shownArchived.size()));
-            section->setData("section", kPickerKindRole);
-            section->setData(id, kPickerHostRole);
-            section->setData(searching
-                                 ? QStringLiteral("搜索结果")
-                                 : expanded
-                                       ? QStringLiteral("点击折叠")
-                                       : QStringLiteral("点击展开"),
-                             kPickerHintRole);
-            section->setToolTip(
+        // 已停止 above 已归档： stopped sessions resume in
+        // place, archived ones restore first.
+        addCollapsedSection(
+            id, name, QStringLiteral("stopped"),
+            QStringLiteral("已停止"), stoppedDirect,
+            pickerStoppedExpanded_,
+            QStringLiteral(
+                "已停止默认折叠，搜索可直接找到；"
+                "点击已停止会话可打开，打开后按任意键恢复"));
+        addCollapsedSection(
+            id, name, QStringLiteral("archived"),
+            QStringLiteral("已归档"), shownArchived,
+            pickerArchivedExpanded_,
+            QStringLiteral(
                 "已归档默认折叠，搜索可直接找到；"
-                "点击已归档会话可恢复并打开（仅本机）");
-            section->setEditable(false);
-            pickerModel_->appendRow(section);
-            if (expanded)
-                for (const ChatInfo &chat : shownArchived)
-                    addChatRow(chat, name);
-        }
+                "点击已归档会话可恢复并打开（仅本机）"));
     }
     if (pickerModel_->rowCount() == 0) {
         auto *row = new QStandardItem(
@@ -566,7 +607,8 @@ void MainWindow::refreshPicker() {
                       "|" +
                       item->data(kPickerMissionRole).toString() +
                       "|" + item->data(kPickerAskRole).toString() + "|" +
-                      QString::number(item->data(kPickerOpenGroupRole).toBool());
+                      QString::number(item->data(kPickerOpenGroupRole).toBool()) +
+                      "|" + item->data(kPickerSectionRole).toString();
         if (!selKey.isEmpty() && key == selKey) select = r;
         if (firstChat < 0 &&
             item->data(kPickerKindRole).toString() == "chat")
@@ -885,13 +927,17 @@ void MainWindow::activatePickerRow(const QModelIndex &idx, bool plusClicked) {
                                    split);
             });
     } else if (kind == "section") {
-        // Toggle this host's archived section; during search
-        // rows are already visible, so toggling only records
-        // the state for when the query clears.
-        if (pickerArchivedExpanded_.contains(host))
-            pickerArchivedExpanded_.remove(host);
+        // Toggle this host's stopped/archived section; during
+        // search rows are already visible, so toggling only
+        // records the state for when the query clears.
+        QSet<QString> &expanded =
+            idx.data(kPickerSectionRole).toString() == "stopped"
+                ? pickerStoppedExpanded_
+                : pickerArchivedExpanded_;
+        if (expanded.contains(host))
+            expanded.remove(host);
         else
-            pickerArchivedExpanded_.insert(host);
+            expanded.insert(host);
         refreshPicker();
     } else if (kind == "node") {
         if (plusClicked && idx.data(kPickerPlusRole).toBool()) {

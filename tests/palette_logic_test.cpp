@@ -51,9 +51,21 @@ int main() {
     CHECK(nodeRank(false, false, false, true) == 3);
     CHECK(nodeRank(false, false, false, false) == 3);
     CHECK(nodeRank(false, true, false, false) == 0); // self pinned
-    CHECK(!picker_logic::archivedRowsVisible(false, false));
-    CHECK(picker_logic::archivedRowsVisible(true, false));
-    CHECK(picker_logic::archivedRowsVisible(false, true)); // search shows archived
+    // Collapsed picker sections （已归档 / 已停止）: hidden by
+    // default, shown when expanded or while searching.
+    CHECK(!picker_logic::collapsedRowsVisible(false, false));
+    CHECK(picker_logic::collapsedRowsVisible(true, false));
+    CHECK(picker_logic::collapsedRowsVisible(false, true)); // search shows rows
+    // Only unopened stopped direct sessions fold into 已停止：
+    // open ones stay listed, mission members stay grouped,
+    // and no other status folds.
+    CHECK(picker_logic::foldsIntoStoppedSection("stopped", false, false));
+    CHECK(!picker_logic::foldsIntoStoppedSection("stopped", true, false));
+    CHECK(!picker_logic::foldsIntoStoppedSection("stopped", false, true));
+    CHECK(!picker_logic::foldsIntoStoppedSection("idle", false, false));
+    CHECK(!picker_logic::foldsIntoStoppedSection("working", false, false));
+    CHECK(!picker_logic::foldsIntoStoppedSection("error", false, false));
+    CHECK(!picker_logic::foldsIntoStoppedSection("needsYou", false, false));
 
     // K filter: @node anywhere, other terms are session text.
     {
