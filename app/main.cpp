@@ -343,6 +343,12 @@ void MainWindow::onEvent(const QJsonObject &ev) {
             if (mirror.value("backend/mode").toString() != backend_)
                 mirror.setValue("backend/mode", backend_);
         }
+        if (ev.contains("remoteBackend")) {
+            remoteBackend_ = ev["remoteBackend"].toString("official");
+            QSettings mirror;
+            if (mirror.value("backend/remoteMode").toString() != remoteBackend_)
+                mirror.setValue("backend/remoteMode", remoteBackend_);
+        }
         if (ev.contains("companionEnabled")) {
             QSettings mirror;
             mirror.setValue("companion/enabled",

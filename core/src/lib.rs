@@ -37,6 +37,7 @@ pub mod companion_host;
 pub mod companion_client;
 #[allow(dead_code)]
 pub mod own_host;
+pub mod own_remote;
 mod own_client;
 mod local;
 pub use local::term;
@@ -204,13 +205,14 @@ pub fn emit(event: Value) {
 }
 
 fn ensure_local() {
-    let (tx, rx, enabled, suppressed) = {
+    let (tx, rx, enabled, suppressed, remote_suppressed) = {
         let mut guard = core().lock().unwrap();
         if guard.local_tx.is_some() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         guard.local_tx = Some(tx.clone());
         (tx, rx, guard.state.local_enabled,
-         guard.state.backend == state::Backend::Own)
+         guard.state.backend == state::Backend::Own,
+         guard.state.remote_backend == state::Backend::Own)
     };
     // The sender clone lets the pipe reader thread post frames
     // into the same channel as UI commands (one blocking wait,
@@ -218,7 +220,8 @@ fn ensure_local() {
     // always runs: delegate remote access needs it even when
     // the 本机 node itself is toggled off.
     std::thread::spawn(move ||
-        local::local_thread(rx, tx, enabled, suppressed));
+        local::local_thread(rx, tx, enabled, suppressed,
+                            remote_suppressed));
 }
 
 /// Spawn the own-daemon client thread on first use (backend
@@ -231,11 +234,12 @@ fn ensure_own() {
         if guard.own_tx.is_some() { return; }
         let (tx, rx) = std::sync::mpsc::channel();
         guard.own_tx = Some(tx.clone());
-        let active = guard.state.backend == state::Backend::Own
+        let local = guard.state.backend == state::Backend::Own
             && guard.state.local_enabled;
-        (tx, rx, active)
+        let remote = guard.state.remote_backend == state::Backend::Own;
+        (tx, rx, (local, remote))
     };
-    std::thread::spawn(move || own_client::own_thread(rx, tx, active));
+    std::thread::spawn(move || own_client::own_thread(rx, tx, active.0, active.1));
 }
 
 /// Pure routing decision for one rq command: which backend
@@ -258,23 +262,28 @@ pub(crate) enum Route {
 }
 
 pub(crate) fn route_command(backend: state::Backend,
+                            remote_backend: state::Backend,
                             cmd: &Value) -> Route {
-    // Companion host settings persist to core state here;
-    // the own daemon reads them at (re)start via
-    // own_host::maybe_start, so forwarding would only earn
-    // an unknown-command error from whichever daemon got it.
-    if cmd["cmd"].as_str() == Some("setCompanion") {
+    if matches!(cmd["cmd"].as_str(), Some("setCompanion")) {
         return Route::Local;
     }
-    if backend != state::Backend::Own {
-        return Route::Official;
-    }
     match cmd["cmd"].as_str().unwrap_or("") {
-        "refreshNodes" => Route::Both,
+        "refreshNodes" => {
+            let local_own = backend == state::Backend::Own;
+            let remote_own = remote_backend == state::Backend::Own;
+            match (local_own, remote_own) {
+                (true, true) => Route::Own,
+                (false, false) => Route::Official,
+                _ => Route::Both,
+            }
+        }
         "setLocalPalette" => Route::Official,
+        "setRemoteBackend" => Route::Own,
         _ => {
             let host = cmd["host"].as_str().unwrap_or("local");
             if host == "local" || host.is_empty() {
+                if backend == state::Backend::Own { Route::Own } else { Route::Official }
+            } else if remote_backend == state::Backend::Own {
                 Route::Own
             } else {
                 Route::Official
@@ -296,27 +305,31 @@ fn send_own(cmd: Value) {
 /// announces connected and a racing own "disconnected"
 /// would overwrite it.
 fn sync_backend_gate() {
-    let (backend, local_enabled) =
-        with_state(|s| (s.backend, s.local_enabled));
+    let (backend, remote_backend, local_enabled) =
+        with_state(|s| (s.backend, s.remote_backend, s.local_enabled));
     ensure_local();
-    if backend == state::Backend::Own {
+    if backend == state::Backend::Own
+        || remote_backend == state::Backend::Own {
         ensure_own();
     }
     let local_tx = { core().lock().unwrap().local_tx.clone() };
     if let Some(tx) = local_tx {
         let _ = tx.send(local::LocalCmd::SetSuppressed(
             backend == state::Backend::Own));
+        let _ = tx.send(local::LocalCmd::SetRemoteSuppressed(
+            remote_backend == state::Backend::Own));
     }
     let own_tx = { core().lock().unwrap().own_tx.clone() };
     if let Some(tx) = own_tx {
-        let active = backend == state::Backend::Own && local_enabled;
-        let down_message = if !active && !local_enabled {
+        let local_active = backend == state::Backend::Own && local_enabled;
+        let remote_active = remote_backend == state::Backend::Own;
+        let down_message = if !local_active && !local_enabled {
             Some("本机节点已关闭".to_string())
         } else {
             None
         };
         let _ = tx.send(own_client::OwnCmd::SetActive {
-            active, down_message });
+            local: local_active, remote: remote_active, down_message });
     }
 }
 
@@ -328,8 +341,8 @@ fn send_local(cmd: Value) {
 
 /// Route one command per route_command (see its doc).
 fn send_routed(cmd: Value) {
-    let backend = with_state(|s| s.backend);
-    match route_command(backend, &cmd) {
+    let (backend, remote_backend) = with_state(|s| (s.backend, s.remote_backend));
+    match route_command(backend, remote_backend, &cmd) {
         Route::Official => send_local(cmd),
         Route::Own => send_own(cmd),
         Route::Both => {
@@ -343,13 +356,14 @@ fn send_routed(cmd: Value) {
 }
 
 fn emit_settings() {
-    let (local_enabled, backend, companion_enabled,
+    let (local_enabled, backend, remote_backend, companion_enabled,
          companion_direct) = with_state(|s| {
-        (s.local_enabled, s.backend, s.companion_enabled,
+        (s.local_enabled, s.backend, s.remote_backend, s.companion_enabled,
          s.companion_direct.clone())
     });
     emit(json!({"event":"settings","localEnabled":local_enabled,
                 "backend":backend.as_str(),
+                "remoteBackend":remote_backend.as_str(),
                 "companionEnabled":companion_enabled,
                 "companionDirect":companion_direct}));
 }
@@ -361,12 +375,17 @@ fn emit_settings() {
 /// the local thread.
 fn send_input(host_id: &str, session: String, data: Vec<u8>) {
     if data.is_empty() { return; }
-    if host_id == "local"
-        && with_state(|s| s.backend) == state::Backend::Own {
+    let own = if host_id == "local" {
+        with_state(|s| s.backend) == state::Backend::Own
+    } else {
+        with_state(|s| s.remote_backend) == state::Backend::Own
+    };
+    if own {
         ensure_own();
         let tx = { core().lock().unwrap().own_tx.clone() };
         if let Some(tx) = tx {
-            let _ = tx.send(own_client::OwnCmd::Input(session, data));
+            let _ = tx.send(own_client::OwnCmd::Input(
+                host_id.to_string(), session, data));
         }
         return;
     }
@@ -407,8 +426,10 @@ pub extern "C" fn rq_init(
     // new is emitted, so connected/overview land first.
     for event in queued { emit(event); }
     ensure_local();
-    if with_state(|s| s.backend) == state::Backend::Own {
+    if with_state(|s| s.backend == state::Backend::Own
+        || s.remote_backend == state::Backend::Own) {
         ensure_own();
+        sync_backend_gate();
     }
     // State load failure (#1): original file preserved, saves
     // blocked this run; surface it once the callback exists.
@@ -495,6 +516,18 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             emit_settings();
             // Fresh overview from the newly serving backend
             // (+ delegate directory, unchanged).
+            send_routed(json!({"cmd":"refreshNodes","host":""}));
+        }
+        "setRemoteBackend" => {
+            let backend = state::Backend::parse(
+                cmd["backend"].as_str().unwrap_or("official"));
+            with_state(|s| { s.remote_backend = backend; s.save(); });
+            ensure_own();
+            sync_backend_gate();
+            // Daemon-hosted companion client starts/stops
+            // there (identity store single-owner).
+            send_own(cmd.clone());
+            emit_settings();
             send_routed(json!({"cmd":"refreshNodes","host":""}));
         }
         "setCompanion" => {
@@ -608,14 +641,14 @@ mod route_tests {
             json!({"cmd":"refreshNodes","host":""}),
             json!({"cmd":"openSession","host":"local","session":"s"}),
         ] {
-            assert_eq!(route_command(Backend::Official, &cmd),
+            assert_eq!(route_command(Backend::Official, Backend::Official, &cmd),
                        Route::Official);
         }
     }
 
     #[test]
     fn own_backend_routes_local_own_remote_delegate() {
-        let route = |cmd: Value| route_command(Backend::Own, &cmd);
+        let route = |cmd: Value| route_command(Backend::Own, Backend::Official, &cmd);
         assert_eq!(route(json!({"cmd":"createChat","host":"local"})),
                    Route::Own);
         assert_eq!(route(json!({"cmd":"createShell","host":"local"})),
@@ -643,12 +676,26 @@ mod route_tests {
     }
 
     #[test]
+    fn remote_own_routes_remote_own_local_official() {
+        let route = |cmd: Value| route_command(
+            Backend::Official, Backend::Own, &cmd);
+        assert_eq!(route(json!({"cmd":"connect","host":"fp"})),
+                   Route::Own);
+        assert_eq!(route(json!({"cmd":"createChat","host":"local"})),
+                   Route::Official);
+        assert_eq!(route(json!({"cmd":"refreshNodes","host":""})),
+                   Route::Both);
+        assert_eq!(route_command(Backend::Own, Backend::Own,
+            &json!({"cmd":"refreshNodes","host":""})), Route::Own);
+    }
+
+    #[test]
     fn set_companion_is_local_on_both_backends() {
         // Handled in lib (persist + emit_settings), never
         // forwarded to official or own daemon.
         for backend in [Backend::Official, Backend::Own] {
             assert_eq!(
-                route_command(backend, &json!(
+                route_command(backend, backend, &json!(
                     {"cmd":"setCompanion","enabled":true,
                      "direct":"0.0.0.0:41920"})),
                 Route::Local);

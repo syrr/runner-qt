@@ -257,6 +257,10 @@ pub enum LocalCmd {
     /// own daemon), so self must not also follow as a
     /// delegate duplicate.
     SetSuppressed(bool),
+    /// Remote backend gate (P2): while suppressed, delegate
+    /// remote directory/connect/overview/pushes are off;
+    /// own companion client owns remote hosts.
+    SetRemoteSuppressed(bool),
     /// One daemon frame from the reader thread, tagged with the
     /// connection generation so frames from a dead connection
     /// never leak into the next one. Sharing the command channel
@@ -1034,6 +1038,7 @@ struct Session {
     /// Own backend active: 本机 is served by own_client,
     /// not this pipe (see LocalCmd::SetSuppressed).
     local_suppressed: bool,
+    remote_suppressed: bool,
     /// Delegate computers we remote_follow (connected hosts).
     followed: HashSet<String>,
     delegate_status: Option<Value>,
@@ -1073,13 +1078,14 @@ struct Session {
 
 impl Session {
     fn new(writer: Arc<Mutex<Stream>>, local_enabled: bool,
-           local_suppressed: bool) -> Self {
+           local_suppressed: bool, remote_suppressed: bool) -> Self {
         Self {
             writer,
             next_id: 0,
             pending: HashMap::new(),
             local_enabled,
             local_suppressed,
+            remote_suppressed,
             followed: HashSet::new(),
             delegate_status: None,
             delegate_computers: None,
@@ -1153,6 +1159,7 @@ impl Session {
     /// Fetch remote_status + remote_computers; the nodes event
     /// emits when both replies land (either may error first).
     fn request_delegate_nodes(&mut self) {
+        if self.remote_suppressed { return; }
         if self.delegate_nodes_wait != 0 {
             self.delegate_nodes_pending = true;
             return;
@@ -1166,6 +1173,7 @@ impl Session {
 
     /// Computers only (remote/status event already gave status).
     fn request_delegate_computers(&mut self) {
+        if self.remote_suppressed { return; }
         if self.delegate_nodes_wait & 0b10 != 0 {
             self.delegate_nodes_pending = true;
             return;
@@ -1183,13 +1191,15 @@ impl Session {
                     self.followed.remove(&self_id);
                 }
             }
-            if let Some(computers) = &self.delegate_computers {
+            if !self.remote_suppressed {
+              if let Some(computers) = &self.delegate_computers {
                 let status = self.delegate_status.clone()
                     .unwrap_or_else(|| json!({}));
                 let local = crate::with_state(|st| st.local_enabled);
                 diag(&delegate_nodes_diag(&status, computers));
                 crate::emit(delegate_nodes_event(
                     &status, computers, local));
+              }
             }
             if self.delegate_nodes_pending {
                 self.delegate_nodes_pending = false;
@@ -1213,6 +1223,7 @@ impl Session {
 
     /// connect: follow for overview pushes + one overview fetch.
     fn delegate_connect(&mut self, host: &str) {
+        if self.remote_suppressed { return; }
         // Self while 本机 is on is the local node, never a
         // second delegate overview/notification source. A
         // follow started before self was known (or while
@@ -1239,6 +1250,7 @@ impl Session {
     }
 
     fn delegate_overview(&mut self, host: &str) {
+        if self.remote_suppressed { return; }
         let _ = self.request_host(
             "remote_overview", json!({"computer": host}),
             "delegate:overview", host);
@@ -1798,9 +1810,11 @@ impl Session {
                             }
                         }
                         "remote/status" => {
-                            self.delegate_status =
-                                Some(payload.clone());
-                            self.request_delegate_computers();
+                            if !self.remote_suppressed {
+                                self.delegate_status =
+                                    Some(payload.clone());
+                                self.request_delegate_computers();
+                            }
                         }
                         "remote/connection" => {
                             if let Some(computer) =
@@ -2129,6 +2143,7 @@ impl Session {
 
     /// Delegate remote-host command (host = computer id).
     fn handle_delegate_cmd(&mut self, cmd: &Value) {
+        if self.remote_suppressed { return; }
         let host = cmd["host"].as_str().unwrap_or("");
         let session = cmd["session"].as_str().unwrap_or("");
         let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
@@ -2208,7 +2223,11 @@ impl Session {
         let cols = cmd["cols"].as_u64().unwrap_or(80).clamp(20, 512);
         let rows = cmd["rows"].as_u64().unwrap_or(24).clamp(8, 256);
         if cmd["cmd"].as_str() == Some("refreshNodes") {
-            self.request_delegate_nodes();
+            if self.remote_suppressed {
+                self.request_overview();
+            } else {
+                self.request_delegate_nodes();
+            }
             return;
         }
         let host = cmd["host"].as_str().unwrap_or(LOCAL_HOST);
@@ -2366,6 +2385,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                  generation: u64,
                  enabled: &mut bool,
                  suppressed: &mut bool,
+                 remote_suppressed: &mut bool,
                  pending_attaches: &mut Vec<Value>,
                  pending_palette: &mut Option<Value>) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(
@@ -2449,7 +2469,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
         }
     }
 
-    let mut session = Session::new(writer, *enabled, *suppressed);
+    let mut session = Session::new(writer, *enabled, *suppressed, *remote_suppressed);
     let _ = session.request("app_version", json!({}), "appVersion");
     session.request_overview(); // gated on local_enabled
     session.request_delegate_nodes();
@@ -2469,7 +2489,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
     let mut coalescer = crate::InputCoalescer::new();
     for cmd in queued {
         handle_local_cmd(&mut session, cmd, enabled,
-                         suppressed, &mut coalescer);
+                         suppressed, remote_suppressed, &mut coalescer);
     }
     if let Some((s, d)) = coalescer.flush() {
         session.send_input(&s, &d);
@@ -2507,7 +2527,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
                 LocalCmd::Frame(_, _) => {} // stale generation
                 cmd => {
                     handle_local_cmd(&mut session, cmd, enabled,
-                                     suppressed, &mut coalescer);
+                                     suppressed, remote_suppressed, &mut coalescer);
                 }
             }
             next = cmd_rx.try_recv().ok();
@@ -2530,6 +2550,7 @@ fn run_connected(stream: Stream, cmd_rx: &Receiver<LocalCmd>,
 fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
                     enabled: &mut bool,
                     suppressed: &mut bool,
+                    remote_suppressed: &mut bool,
                     coalescer: &mut crate::InputCoalescer) {
     match cmd {
         LocalCmd::Input(host, sess, data) => {
@@ -2596,6 +2617,24 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
                 session.request_overview();
             }
         }
+        LocalCmd::SetRemoteSuppressed(on) => {
+            *remote_suppressed = on;
+            session.remote_suppressed = on;
+            if on {
+                // Own companion client owns remote: drop
+                // delegate follows/attaches so no double
+                // overview/notification/controller.
+                session.followed.clear();
+                let remote: Vec<(String,String)> = session.attaches.values()
+                    .filter(|a| a.host != LOCAL_HOST)
+                    .map(|a| (a.host.clone(), a.session.clone())).collect();
+                for (host, sess) in remote { session.detach(&host, &sess); }
+                session.delegate_nodes_wait = 0;
+                session.delegate_nodes_pending = false;
+            } else {
+                session.request_delegate_nodes();
+            }
+        }
         LocalCmd::Frame(_, _) => {} // handled by caller
     }
 }
@@ -2608,7 +2647,8 @@ fn handle_local_cmd(session: &mut Session, cmd: LocalCmd,
 pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                     cmd_tx: std::sync::mpsc::Sender<LocalCmd>,
                     mut enabled: bool,
-                    mut suppressed: bool) {
+                    mut suppressed: bool,
+                    mut remote_suppressed: bool) {
     let mut announced_down = false;
     let mut generation: u64 = 0;
     // openSession commands received while disconnected, replayed
@@ -2624,7 +2664,7 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                 generation += 1;
                 match run_connected(stream, &cmd_rx, &cmd_tx,
                                     generation, &mut enabled,
-                                    &mut suppressed,
+                                    &mut suppressed, &mut remote_suppressed,
                                     &mut pending_attaches,
                                     &mut pending_palette) {
                     Ok(()) => {}
@@ -2658,6 +2698,11 @@ pub fn local_thread(cmd_rx: Receiver<LocalCmd>,
                 }
                 Ok(LocalCmd::SetSuppressed(on)) => {
                     suppressed = on;
+                    announced_down = false;
+                    break;
+                }
+                Ok(LocalCmd::SetRemoteSuppressed(on)) => {
+                    remote_suppressed = on;
                     announced_down = false;
                     break;
                 }
@@ -2974,7 +3019,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut session = Session::new(
-            Arc::new(Mutex::new(mine)), true, false);
+            Arc::new(Mutex::new(mine)), true, false, false);
         let read_req = |peer: &mut UnixStream| {
             let frame = Frame::read(peer).unwrap();
             assert_eq!(frame.kind, REQUEST);
@@ -3046,7 +3091,7 @@ mod tests {
     fn delegate_follow_failure_allows_retry() {
         use std::os::unix::net::UnixStream;
         let (mut peer, mine) = UnixStream::pair().unwrap();
-        let mut session = Session::new(Arc::new(Mutex::new(mine)), true, false);
+        let mut session = Session::new(Arc::new(Mutex::new(mine)), true, false, false);
         session.delegate_connect("host");
         let follow = Frame::read(&mut peer).unwrap().decode_json().unwrap();
         assert!(follow["request"].get("remote_follow").is_some());
@@ -3074,7 +3119,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let mut session = Session::new(
-            Arc::new(Mutex::new(mine)), false, false);
+            Arc::new(Mutex::new(mine)), false, false, false);
         session.request_overview();
         session.handle_cmd(&json!({"cmd":"createChat",
             "host":"local","cols":80,"rows":24}));
@@ -3542,7 +3587,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let mut session = Session::new(
-            Arc::new(Mutex::new(mine)), true, true);
+            Arc::new(Mutex::new(mine)), true, true, false);
         assert!(!session.local_active());
         session.request_overview();
         session.handle_cmd(&json!({"cmd":"createChat",

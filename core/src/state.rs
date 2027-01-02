@@ -98,6 +98,10 @@ pub struct State {
     /// 本机 backend (Settings -> 账户, default official).
     #[serde(default)]
     pub backend: Backend,
+    /// Remote backend (P2): official delegate (default) or
+    /// own companion client hosted in own daemon.
+    #[serde(default)]
+    pub remote_backend: Backend,
     /// Own companion host in the own daemon (Settings ->
     /// 账户, default off = no direct listener, no relay
     /// host loop). Read by own_host::maybe_start at daemon
@@ -125,6 +129,7 @@ impl Default for State {
         Self {
             local_enabled: true,
             backend: Backend::Official,
+            remote_backend: Backend::Official,
             companion_enabled: false,
             companion_direct: String::new(),
             save_blocked: false,

@@ -1,16 +1,27 @@
-//! P1 wiring: adapt daemon Runtime + IdentityStore to
-//! companion_host driver; direct listener then relay host
-//! loop with reconnect. Opt-in via persisted settings
-//! (state companion_enabled/companion_direct, Settings ->
-//! 账户, default off); env still overrides:
-//! RQ_COMPANION=1 forces on, =0 forces off,
-//! RQ_COMPANION_DIRECT=ip:port overrides the direct
+//! P1/P2 wiring: adapt daemon Runtime + IdentityStore to
+//! the companion_host driver (direct listener, then relay
+//! host loop with reconnect) and to the companion_client
+//! driver (own_remote.rs) serving remote hosts.
+//!
+//! The daemon is the identity store's single owner: host
+//! and client share one `Arc<Mutex<IdentityStore>>`, and
+//! the GUI never opens it. Companion host is opt-in via
+//! persisted settings (state companion_enabled /
+//! companion_direct, Settings -> 账户, default off); env
+//! still overrides: RQ_COMPANION=1 forces on, =0 forces
+//! off, RQ_COMPANION_DIRECT=ip:port overrides the direct
 //! address (empty clears it), RQ_IDENTITY_DIR overrides
-//! store dir.
+//! store dir. The remote client starts when the persisted
+//! remote_backend is `own`, and at runtime via the
+//! `setRemoteBackend` daemon command (controller installed
+//! here unconditionally, so a later switch works even
+//! when both were off at daemon start; the store itself
+//! opens lazily on first use).
 use crate::companion_host::*;
 use crate::daemon_runtime::Runtime;
 use crate::hub::*;
 use crate::identity_store::IdentityStore;
+use crate::own_remote::{start_remote_client, OwnRemoteClient};
 use crate::transport::*;
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -29,6 +40,12 @@ impl HostChannel for RuntimeChannel {
         Ok(self.poll_events())
     }
     fn input(&mut self, session: &str, data: &[u8]) -> Result<(), BackendError> {
+        // A paired peer addresses local sessions only: the
+        // `host\u{1f}session` remote encoding is reserved
+        // for pipe GUI clients (daemon_runtime handle_input).
+        if session.contains('\u{1f}') {
+            return Err(BackendError::failed("invalid session id"));
+        }
         self.runtime.handle_input(session, data.to_vec()); Ok(())
     }
     fn poll_events(&mut self) -> Vec<Value> {
@@ -104,12 +121,108 @@ fn resolve_config(state_enabled: bool, state_direct: &str,
     (enabled, direct)
 }
 
-/// Start companion host if enabled in persisted state
-/// (companion_enabled, default off = no listener) or
-/// forced by RQ_COMPANION=1; =0 forces off. Direct first
-/// (companion_direct / RQ_COMPANION_DIRECT), relay loop
-/// if enrolled. Called at daemon start, so a settings
-/// change takes effect on daemon restart.
+/// Shared daemon-side companion state: one identity
+/// store for host + remote client, opened lazily so a
+/// daemon with both backends off never touches it.
+/// `op` serialises start/stop so concurrent
+/// setRemoteBackend commands cannot interleave a client
+/// shutdown with a fresh start over the same store.
+struct Shared {
+    runtime: Arc<Runtime>,
+    stop: Arc<AtomicBool>,
+    dir: PathBuf,
+    direct: Option<String>,
+    op: Mutex<()>,
+    inner: Mutex<SharedInner>,
+}
+
+#[derive(Default)]
+struct SharedInner {
+    store: Option<Arc<Mutex<IdentityStore>>>,
+    host_started: bool,
+    client: Option<Arc<OwnRemoteClient>>,
+}
+
+impl Shared {
+    fn store(&self) -> Result<Arc<Mutex<IdentityStore>>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(store) = &inner.store {
+            return Ok(store.clone());
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let store = IdentityStore::open_in_dir(&self.dir)
+            .map_err(|e| e.to_string())?;
+        let store = Arc::new(Mutex::new(store));
+        inner.store = Some(store.clone());
+        Ok(store)
+    }
+
+    /// Start the companion host loop (direct + relay) on
+    /// its own thread. Creates the host identity if none
+    /// exists yet, as before; a later remote-client start
+    /// then sees it as self_fingerprint.
+    fn ensure_host(&self) -> Result<(), String> {
+        if self.inner.lock().unwrap().host_started {
+            return Ok(());
+        }
+        let store = self.store()?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.host_started {
+                return Ok(());
+            }
+            inner.host_started = true;
+        }
+        let runtime = self.runtime.clone();
+        let stop = self.stop.clone();
+        let direct = self.direct.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run_host(runtime, stop, direct, store) {
+                eprintln!("[runner-qt companion] {e}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Remote-backend controller: start/stop the companion
+    /// client over the shared store. Idempotent both ways.
+    /// Stopping uninstalls from the runtime first (no new
+    /// dispatch), then shuts the driver down and joins it.
+    fn set_remote(&self, own: bool) -> Result<(), String> {
+        let _op = self.op.lock().unwrap();
+        if own {
+            if self.inner.lock().unwrap().client.is_some() {
+                return Ok(());
+            }
+            let store = self.store()?;
+            let client =
+                start_remote_client(&self.runtime, store, self.dir.clone())?;
+            self.inner.lock().unwrap().client = Some(client);
+            Ok(())
+        } else {
+            let client = self.inner.lock().unwrap().client.take();
+            self.runtime.install_remote_client(None);
+            if let Some(client) = client {
+                client.stop();
+                eprintln!("[runner-qt remote] companion client stopped");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Daemon-start wiring, called before serve: always
+/// install the remote-backend controller (runtime
+/// setRemoteBackend must work even when everything was
+/// off at start), start the companion host if enabled in
+/// persisted state (companion_enabled, default off = no
+/// listener) or forced by RQ_COMPANION=1 (=0 forces off;
+/// direct first, relay loop if enrolled), and start the
+/// remote companion client when the persisted
+/// remote_backend is `own`. Host starts first so its
+/// identity exists for the client's self_fingerprint.
+/// Companion settings changes take effect on daemon
+/// restart; remote_backend also switches at runtime.
 pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
     let state = crate::state::State::load();
     let env_enabled = std::env::var("RQ_COMPANION").ok();
@@ -117,19 +230,42 @@ pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
     let (enabled, direct) = resolve_config(
         state.companion_enabled, &state.companion_direct,
         env_enabled.as_deref(), env_direct.as_deref());
-    if !enabled { return; }
-    std::thread::spawn(move || {
-        if let Err(e) = run(runtime, stop, direct) { eprintln!("[runner-qt companion] {e}"); }
+    let remote_own =
+        state.remote_backend == crate::state::Backend::Own;
+    let shared = Arc::new(Shared {
+        runtime: runtime.clone(),
+        stop,
+        dir: store_dir(),
+        direct,
+        op: Mutex::new(()),
+        inner: Mutex::new(SharedInner::default()),
     });
+    {
+        let shared = shared.clone();
+        runtime.install_remote_controller(Arc::new(move |own| {
+            shared.set_remote(own)
+        }));
+    }
+    if enabled {
+        if let Err(e) = shared.ensure_host() {
+            eprintln!("[runner-qt companion] {e}");
+        }
+    }
+    if remote_own {
+        if let Err(e) = shared.set_remote(true) {
+            eprintln!("[runner-qt remote] companion client start: {e}");
+        }
+    }
 }
 
-fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
-       direct: Option<String>) -> Result<(), String> {
-    let dir = store_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut store = IdentityStore::open_in_dir(&dir).map_err(|e| e.to_string())?;
-    store.load_or_create_host_identity(now_secs()).map_err(|e| e.to_string())?;
-    let private = *store.host_private_key().ok_or("no identity")?;
+fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
+            direct: Option<String>,
+            store: Arc<Mutex<IdentityStore>>) -> Result<(), String> {
+    let private = {
+        let mut store = store.lock().unwrap();
+        store.load_or_create_host_identity(now_secs()).map_err(|e| e.to_string())?;
+        *store.host_private_key().ok_or("no identity")?
+    };
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "runner-qt".into());
     let mut config = HostConfig::new(private, hostname.clone());
     // A malformed persisted/env direct address must not
@@ -146,7 +282,6 @@ fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
     if let Some(sa) = direct_addr {
         config.lan_endpoint = Some(Endpoint { address: sa.ip().to_string(), port: sa.port() });
     }
-    let store = Arc::new(Mutex::new(store));
     let driver = HostDriver::new(config, Arc::new(RuntimeBackend { runtime }),
         Arc::new(StoreTrust { store: store.clone() }), stop.clone());
     if let Some(sa) = direct_addr {
@@ -222,6 +357,44 @@ pub fn enroll(store: &mut IdentityStore, origin: &Origin, host: &HostInfo,
 #[cfg(test)]
 mod tests {
     use super::resolve_config;
+    use super::{Shared, SharedInner};
+    use crate::daemon_runtime::{DaemonConfig, Runtime};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn shared_remote_start_stop_idempotent() {
+        // No enrollment in the temp store: directory fetch
+        // fails locally (no credential), no network.
+        let dir = std::env::temp_dir().join(format!(
+            "runner-qt-own-host-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = Runtime::new(
+            DaemonConfig::default().with_sessions_file(None),
+        )
+        .unwrap();
+        let shared = Shared {
+            runtime: runtime.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            dir: dir.clone(),
+            direct: None,
+            op: Mutex::new(()),
+            inner: Mutex::new(SharedInner::default()),
+        };
+        // One store Arc shared by every caller (host +
+        // client), opened lazily.
+        let store_a = shared.store().unwrap();
+        let store_b = shared.store().unwrap();
+        assert!(Arc::ptr_eq(&store_a, &store_b));
+        shared.set_remote(true).unwrap();
+        shared.set_remote(true).unwrap();
+        shared.set_remote(false).unwrap();
+        shared.set_remote(false).unwrap();
+        // Restart after stop works over the same store.
+        shared.set_remote(true).unwrap();
+        shared.set_remote(false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn state_defaults_off_env_overrides() {

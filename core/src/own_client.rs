@@ -46,8 +46,8 @@ use std::time::{Duration, Instant};
 pub enum OwnCmd {
     /// One Qt command object for host "local".
     Cmd(Value),
-    /// Raw terminal input (fast path): session + bytes.
-    Input(String, Vec<u8>),
+    /// Raw terminal input: host + session + bytes.
+    Input(String, String, Vec<u8>),
     /// Backend/local-enabled gate. `active` = backend is
     /// own AND 本机 enabled. Deactivation keeps the pipe
     /// open but suppresses events/commands (closing only
@@ -62,7 +62,7 @@ pub enum OwnCmd {
     /// switch back to official the official thread owns it
     /// and a racing "disconnected" here would overwrite its
     /// "connected".
-    SetActive { active: bool, down_message: Option<String> },
+    SetActive { local: bool, remote: bool, down_message: Option<String> },
     /// One daemon frame from the reader thread, generation
     /// tagged like local.rs so a dead connection's frames
     /// never leak into the next one.
@@ -155,6 +155,21 @@ pub fn down_action(cmd: &Value) -> DownAction {
     }
 }
 
+fn cmd_host(cmd: &Value) -> &str {
+    cmd["host"].as_str().unwrap_or("local")
+}
+fn host_active(host: &str, local: bool, remote: bool) -> bool {
+    if host == "local" || host.is_empty() { local } else { remote }
+}
+fn event_active(event: &Value, local: bool, remote: bool) -> bool {
+    if event["event"].as_str() == Some("nodes") { return remote; }
+    host_active(event["host"].as_str().unwrap_or("local"), local, remote)
+}
+fn input_key(host: &str, session: &str) -> String {
+    if host == "local" { session.to_string() }
+    else { format!("{host}\u{1f}{session}") }
+}
+
 fn emit_host_state(state: &str, message: &str) {
     crate::emit(json!({"event": "hostState", "host": "local",
                        "state": state, "message": message,
@@ -216,7 +231,7 @@ fn run_connected<S: ClientStream>(
     cmd_tx: &Sender<OwnCmd>,
     generation: u64,
     pending_attaches: &mut Vec<Value>,
-    active: &mut bool,
+    active: &mut (bool, bool),
 ) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(stream.clone_stream()?));
     let write_frame = |frame: &Frame| -> io::Result<()> {
@@ -289,9 +304,9 @@ fn run_connected<S: ClientStream>(
                 }
             }
             Ok(OwnCmd::Frame(_, _)) => {} // stale generation
-            Ok(OwnCmd::SetActive { active: on, down_message }) => {
-                *active = on;
-                if !on {
+            Ok(OwnCmd::SetActive { local, remote, down_message }) => {
+                *active = (local, remote);
+                if !local {
                     if let Some(message) = down_message {
                         emit_host_state("disconnected", &message);
                     }
@@ -309,13 +324,13 @@ fn run_connected<S: ClientStream>(
             }
         }
     };
-    if *active {
+    if active.0 {
         crate::emit(json!({"event": "welcome", "host": "local",
                            "route": "own",
                            "endpoint": default_pipe_name(),
                            "pid": welcome.pid}));
     }
-    if *active && welcome.version_mismatch {
+    if (active.0 || active.1) && welcome.version_mismatch {
         emit_error(
             "daemon",
             "",
@@ -325,12 +340,14 @@ fn run_connected<S: ClientStream>(
                 if welcome.version.is_empty() { "未知" } else { &welcome.version },
                 env!("CARGO_PKG_VERSION")));
     }
-    if *active {
+    if active.0 {
         emit_host_state("connected", "自有 daemon");
-        // Replay attaches queued while down, then handshake
-        // queue, in arrival order.
+    }
+    if active.0 || active.1 {
         for cmd in pending_attaches.drain(..) {
-            write_frame(&Frame::json(FRAME_CMD, &cmd))?;
+            if host_active(cmd_host(&cmd), active.0, active.1) {
+                write_frame(&Frame::json(FRAME_CMD, &cmd))?;
+            }
         }
     }
     let mut coalescer = crate::InputCoalescer::new();
@@ -353,7 +370,7 @@ fn run_connected<S: ClientStream>(
         while let Some(cmd) = next.take() {
             match cmd {
                 OwnCmd::Frame(gen, frame) if gen == generation => {
-                    if *active {
+                    if active.0 || active.1 {
                         if let Some((s, d)) = coalescer.flush() {
                             write_frame(&input_frame(&s, &d)?)?;
                         }
@@ -362,9 +379,11 @@ fn run_connected<S: ClientStream>(
                     // Inactive: drain and discard (see
                     // SetActive doc); the overview resyncs
                     // on reactivation.
-                    if *active && frame.kind == FRAME_EVENT {
+                    if frame.kind == FRAME_EVENT {
                         if let Some(event) = frame.decode_json() {
-                            crate::emit(event);
+                            if event_active(&event, active.0, active.1) {
+                                crate::emit(event);
+                            }
                         }
                     }
                     // Non-EVENT frames after WELCOME are not
@@ -377,7 +396,7 @@ fn run_connected<S: ClientStream>(
             }
             next = cmd_rx.try_recv().ok();
         }
-        if *active {
+        if active.0 || active.1 {
             if let Some((s, d)) = coalescer.flush() {
                 write_frame(&input_frame(&s, &d)?)?;
             }
@@ -393,36 +412,37 @@ fn run_connected<S: ClientStream>(
 fn handle_cmd(
     cmd: OwnCmd,
     coalescer: &mut crate::InputCoalescer,
-    active: &mut bool,
+    active: &mut (bool, bool),
     pending_attaches: &mut Vec<Value>,
     write_frame: &dyn Fn(&Frame) -> io::Result<()>,
 ) -> io::Result<()> {
     match cmd {
-        OwnCmd::Input(session, data) => {
-            if *active {
-                if let Some((s, d)) = coalescer.push(session, data) {
+        OwnCmd::Input(host, session, data) => {
+            if host_active(&host, active.0, active.1) {
+                if let Some((s, d)) = coalescer.push(input_key(&host, &session), data) {
                     write_frame(&input_frame(&s, &d)?)?;
                 }
             }
             Ok(())
         }
         OwnCmd::Cmd(cmd) => {
-            if !*active {
+            if !host_active(cmd_host(&cmd), active.0, active.1)
+                && cmd["cmd"].as_str() != Some("setRemoteBackend") {
                 match down_action(&cmd) {
                     DownAction::QueueAttach => {
                         let session = cmd["session"]
                             .as_str().unwrap_or("").to_string();
-                        pending_attaches.retain(|c| {
-                            c["session"].as_str() != Some(&session)
-                        });
+                        let host = cmd_host(&cmd).to_string();
+                        pending_attaches.retain(|c| !(cmd_host(c) == host
+                            && c["session"].as_str() == Some(&session)));
                         pending_attaches.push(cmd);
                     }
                     DownAction::CancelAttach => {
                         let session = cmd["session"]
                             .as_str().unwrap_or("").to_string();
-                        pending_attaches.retain(|c| {
-                            c["session"].as_str() != Some(&session)
-                        });
+                        let host = cmd_host(&cmd).to_string();
+                        pending_attaches.retain(|c| !(cmd_host(c) == host
+                            && c["session"].as_str() == Some(&session)));
                     }
                     _ => {}
                 }
@@ -433,19 +453,24 @@ fn handle_cmd(
             }
             write_frame(&Frame::json(FRAME_CMD, &cmd))
         }
-        OwnCmd::SetActive { active: on, down_message } => {
+        OwnCmd::SetActive { local, remote, down_message } => {
             let was = *active;
-            *active = on;
-            if on && !was {
+            *active = (local, remote);
+            if local && !was.0 {
                 emit_host_state("connected", "自有 daemon");
+            }
+            if (local && !was.0) || (remote && !was.1) {
+                let mut keep = Vec::new();
                 for cmd in pending_attaches.drain(..) {
-                    write_frame(&Frame::json(FRAME_CMD, &cmd))?;
+                    if host_active(cmd_host(&cmd), local, remote) {
+                        write_frame(&Frame::json(FRAME_CMD, &cmd))?;
+                    } else { keep.push(cmd); }
                 }
-                // Overview may have moved while suppressed.
-                write_frame(&Frame::json(
-                    FRAME_CMD,
-                    &json!({"cmd": "refreshNodes", "host": "local"})))?;
-            } else if !on && was {
+                *pending_attaches = keep;
+                write_frame(&Frame::json(FRAME_CMD,
+                    &json!({"cmd": "refreshNodes", "host": ""})))?;
+            }
+            if !local && was.0 {
                 let _ = coalescer.flush();
                 if let Some(message) = down_message {
                     emit_host_state("disconnected", &message);
@@ -464,19 +489,21 @@ fn handle_cmd(
 pub fn own_thread(
     cmd_rx: Receiver<OwnCmd>,
     cmd_tx: Sender<OwnCmd>,
-    mut active: bool,
+    local: bool,
+    remote: bool,
 ) {
+    let mut active = (local, remote);
     let mut generation: u64 = 0;
     let mut announced_down = false;
     let mut pending_attaches: Vec<Value> = Vec::new();
     let mut last_spawn: Option<Instant> = None;
     loop {
-        if !active {
+        if !active.0 && !active.1 {
             match cmd_rx.recv() {
-                Ok(OwnCmd::SetActive { active: on, down_message }) => {
-                    active = on;
+                Ok(OwnCmd::SetActive { local, remote, down_message }) => {
+                    active = (local, remote);
                     announced_down = false;
-                    if !active {
+                    if !local {
                         if let Some(message) = down_message {
                             emit_host_state("disconnected", &message);
                         }
@@ -497,7 +524,7 @@ pub fn own_thread(
                 ) {
                     Ok(()) => return, // command channel closed
                     Err(_) => {
-                        if active {
+                        if active.0 {
                             emit_host_state(
                                 "disconnected",
                                 "自有 daemon 已断开，正在重连…");
@@ -508,7 +535,7 @@ pub fn own_thread(
             }
             Err(_) => {
                 let spawned = maybe_spawn_daemon(&mut last_spawn);
-                if !announced_down {
+                if !announced_down && active.0 {
                     announced_down = true;
                     emit_host_state(
                         "disconnected",
@@ -525,14 +552,14 @@ pub fn own_thread(
         // Retry cadence, still responsive to the gate and
         // to commands that must queue/fail while down.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while active && Instant::now() < deadline {
+        while (active.0 || active.1) && Instant::now() < deadline {
             match cmd_rx.recv_timeout(
                 deadline.saturating_duration_since(Instant::now()))
             {
-                Ok(OwnCmd::SetActive { active: on, down_message }) => {
-                    active = on;
+                Ok(OwnCmd::SetActive { local, remote, down_message }) => {
+                    active = (local, remote);
                     announced_down = false;
-                    if !active {
+                    if !local {
                         if let Some(message) = down_message {
                             emit_host_state("disconnected", &message);
                         }
@@ -561,7 +588,7 @@ pub fn own_thread(
                         cmd["session"].as_str().unwrap_or(""),
                         "自有 daemon 未运行，正在启动，请稍后重试"),
                 },
-                Ok(OwnCmd::Input(_, _)) => {} // drop, no per-key error
+                Ok(OwnCmd::Input(_, _, _)) => {}
                 Ok(OwnCmd::Frame(_, _)) => {} // stale reader
                 Err(_) => break,
             }
@@ -689,7 +716,7 @@ mod tests {
         // Detached: channel sender clones keep it parked
         // after the assertions; process exit reaps it.
         let _thread = std::thread::spawn(move || {
-            let mut active = true;
+            let mut active = (true, false);
             run_connected(client, &rx, &thread_tx, 1,
                           &mut pending, &mut active)
         });
@@ -716,7 +743,7 @@ mod tests {
         let cmd = Frame::read(&mut daemon).unwrap();
         assert_eq!(cmd.kind, FRAME_CMD);
         assert_eq!(cmd.decode_json().unwrap()["cmd"], "createShell");
-        tx.send(OwnCmd::Input("own-1".into(), b"ls\r".to_vec()))
+        tx.send(OwnCmd::Input("local".into(), "own-1".into(), b"ls\r".to_vec()))
             .unwrap();
         tx.send(OwnCmd::Cmd(json!({
             "cmd": "resize", "host": "local", "session": "own-1",
@@ -731,11 +758,11 @@ mod tests {
         assert_eq!(resize.decode_json().unwrap()["cmd"], "resize");
         // Deactivate: commands drop, no shutdown frame;
         // reactivate: refreshNodes resync goes out.
-        tx.send(OwnCmd::SetActive { active: false, down_message: None })
+        tx.send(OwnCmd::SetActive { local: false, remote: false, down_message: None })
             .unwrap();
         tx.send(OwnCmd::Cmd(json!({
             "cmd": "createShell", "host": "local"}))).unwrap();
-        tx.send(OwnCmd::SetActive { active: true, down_message: None })
+        tx.send(OwnCmd::SetActive { local: true, remote: false, down_message: None })
             .unwrap();
         let resync = Frame::read(&mut daemon).unwrap();
         assert_eq!(resync.kind, FRAME_CMD);
@@ -751,7 +778,7 @@ mod tests {
         let thread_tx = tx.clone();
         let thread = std::thread::spawn(move || {
             let mut pending = Vec::new();
-            let mut active = true;
+            let mut active = (true, false);
             run_connected(client, &rx, &thread_tx, 1,
                           &mut pending, &mut active)
         });

@@ -76,6 +76,18 @@
 //!   archived/unread/size; no replay ring). A corrupt
 //!   file is quarantined aside, never silently
 //!   overwritten, and never blocks startup.
+//! * Remote hosts (P2): commands whose `host` is neither
+//!   empty nor the local host dispatch to the installed
+//!   [`RemoteBackend`] (the daemon-hosted companion
+//!   client, own_remote.rs) instead of the registry;
+//!   `refreshNodes` also refreshes its directory, and
+//!   `setRemoteBackend{backend}` starts/stops it through
+//!   the installed controller (own_host). Remote `INPUT`
+//!   frames encode the session as `host\u{1f}session`.
+//!   Companion-host (external) clients never see remote
+//!   commands or events: a paired peer only reaches the
+//!   local host. Remote events broadcast to pipe (GUI)
+//!   clients only via [`Runtime::broadcast_event`].
 //! * Events: `overview` / `status` / `closed` / `resized`
 //!   broadcast to every connected client; `output` goes
 //!   to the clients attached to that session;
@@ -455,9 +467,43 @@ fn is_shutdown_cmd(cmd: &Value) -> bool {
 
 type DisconnectHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Daemon-hosted remote backend (P2 companion client,
+/// own_remote.rs): serves rq commands addressed to a
+/// remote host fingerprint. Results arrive asynchronously
+/// as events the backend broadcasts itself
+/// ([`Runtime::broadcast_event`]); `Err` here is only a
+/// synchronous refusal (unknown command, bad host id,
+/// client stopped) surfaced as an `error` event.
+pub trait RemoteBackend: Send + Sync {
+    fn handle_command(&self, cmd: &Value) -> Result<(), String>;
+    fn handle_input(&self, host: &str, session: &str, data: Vec<u8>);
+    /// Refresh the account directory and broadcast a
+    /// `nodes` event. `force` bypasses the directory
+    /// cache TTL (explicit `refreshNodes`); a fresh pipe
+    /// client resyncs with `force = false` so probes do
+    /// not turn into hub traffic.
+    fn refresh_directory(&self, force: bool);
+}
+
+/// Start/stop hook for the remote backend, installed by
+/// own_host (which owns the identity store the client
+/// shares with the companion host). `true` starts the
+/// client and installs it via
+/// [`Runtime::install_remote_client`]; `false` uninstalls
+/// and stops it. Runtime only: persisting the backend
+/// choice is the GUI/state layer's job, so daemon
+/// shutdown can stop the client without flipping the
+/// persisted setting.
+pub type RemoteController =
+    Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
 struct ClientHandle {
     name: String,
     tx: SyncSender<Arc<Vec<u8>>>,
+    /// In-process companion-host peer (register_external_client),
+    /// not a pipe GUI client: local host only, never sees
+    /// remote-backend commands/events.
+    external: bool,
     /// Sessions this client attached, counted: split
     /// panes can `openSession` the same session twice and
     /// close once, mirroring the registry's attach count.
@@ -502,6 +548,13 @@ pub struct Runtime {
     /// not overwrite the running daemon's newer file
     /// with its stale load.
     sessions_dirty: AtomicBool,
+    /// Installed remote backend (companion client), if
+    /// running. Cloned out before dispatch so command
+    /// handling never holds this lock.
+    remote: Mutex<Option<Arc<dyn RemoteBackend>>>,
+    /// Start/stop hook for `remote` (own_host); absent in
+    /// embedders/tests that never host a companion client.
+    remote_controller: Mutex<Option<RemoteController>>,
 }
 
 impl Runtime {
@@ -553,6 +606,8 @@ impl Runtime {
             store,
             save_lock: Mutex::new(()),
             sessions_dirty: AtomicBool::new(false),
+            remote: Mutex::new(None),
+            remote_controller: Mutex::new(None),
         }))
     }
 
@@ -633,6 +688,7 @@ impl Runtime {
         inner: &mut Inner,
         name: String,
         disconnect: Option<DisconnectHook>,
+        external: bool,
     ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
         if inner.clients.len() >= MAX_CLIENTS {
             return None;
@@ -645,6 +701,7 @@ impl Runtime {
             ClientHandle {
                 name,
                 tx,
+                external,
                 attached: HashMap::new(),
                 disconnect,
             },
@@ -661,7 +718,7 @@ impl Runtime {
         disconnect: Option<DisconnectHook>,
     ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
         let mut inner = self.inner.lock().unwrap();
-        Self::insert_client_locked(&mut inner, name.into(), disconnect)
+        Self::insert_client_locked(&mut inner, name.into(), disconnect, false)
     }
 
     /// Register an in-process companion client (P1 host
@@ -673,11 +730,106 @@ impl Runtime {
         name: impl Into<String>,
     ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
         let mut inner = self.inner.lock().unwrap();
-        Self::insert_client_locked(&mut inner, name.into(), None)
+        Self::insert_client_locked(&mut inner, name.into(), None, true)
     }
     pub fn remove_external_client(&self, id: ClientId) { self.remove_client(id); }
     pub fn overview_value(&self) -> Value {
         self.inner.lock().unwrap().registry.overview()
+    }
+
+    // ---- remote backend (P2 companion client) ----
+
+    /// Install (or clear, with `None`) the remote backend
+    /// serving non-local hosts. Called by the controller
+    /// on start/stop; dispatch clones the handle out, so
+    /// clearing never blocks an in-flight command.
+    pub fn install_remote_client(
+        &self,
+        remote: Option<Arc<dyn RemoteBackend>>,
+    ) {
+        *self.remote.lock().unwrap() = remote;
+    }
+
+    /// Install the start/stop hook behind the
+    /// `setRemoteBackend` command (own_host::maybe_start).
+    pub fn install_remote_controller(&self, controller: RemoteController) {
+        *self.remote_controller.lock().unwrap() = Some(controller);
+    }
+
+    fn remote_client(&self) -> Option<Arc<dyn RemoteBackend>> {
+        self.remote.lock().unwrap().clone()
+    }
+
+    fn remote_controller(&self) -> Option<RemoteController> {
+        self.remote_controller.lock().unwrap().clone()
+    }
+
+    /// The running remote backend, lazily starting it via
+    /// the controller when the persisted remote backend is
+    /// `own` but the client is not up yet (GUI activation
+    /// replays attaches/refreshNodes before its
+    /// `setRemoteBackend` lands; a daemon restart races
+    /// the same way). Never starts when the persisted
+    /// backend is official: a stray remote command must
+    /// not resurrect a client the user switched off.
+    fn ensure_remote_client(&self) -> Option<Arc<dyn RemoteBackend>> {
+        if let Some(remote) = self.remote_client() {
+            return Some(remote);
+        }
+        let controller = self.remote_controller()?;
+        if crate::state::State::load().remote_backend
+            != crate::state::Backend::Own
+        {
+            return None;
+        }
+        match controller(true) {
+            Ok(()) => self.remote_client(),
+            Err(e) => {
+                eprintln!("[runner-qt daemon] remote client start: {e}");
+                None
+            }
+        }
+    }
+
+    fn is_external_client(&self, id: ClientId) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .clients
+            .get(&id)
+            .is_some_and(|c| c.external)
+    }
+
+    /// Broadcast one event to every pipe (GUI) client.
+    /// External companion-host peers are excluded: remote
+    /// directory/session events are this machine's client
+    /// view, not something a paired peer may observe.
+    /// Stalled clients are disconnected, as in routing.
+    pub fn broadcast_event(&self, event: Value) {
+        let dead = {
+            let inner = self.inner.lock().unwrap();
+            let Ok(bytes) = Frame::json(FRAME_EVENT, &event).encode()
+            else {
+                return; // > MAX_FRAME: cannot happen for rq events
+            };
+            let bytes = Arc::new(bytes);
+            let mut dead: Vec<ClientId> = Vec::new();
+            for (id, client) in &inner.clients {
+                if client.external {
+                    continue;
+                }
+                match client.tx.try_send(bytes.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_))
+                    | Err(TrySendError::Disconnected(_)) => dead.push(*id),
+                }
+            }
+            dead
+        };
+        for id in dead {
+            eprintln!("[runner-qt daemon] disconnecting stalled client {id}");
+            self.remove_client(id);
+        }
     }
 
     /// Register a pipe client and queue WELCOME + the
@@ -690,22 +842,33 @@ impl Runtime {
         client_pid: Option<u32>,
         disconnect: Option<DisconnectHook>,
     ) -> Option<(ClientId, Receiver<Arc<Vec<u8>>>)> {
-        let mut inner = self.inner.lock().unwrap();
-        let (id, rx) = Self::insert_client_locked(&mut inner, hello.client.clone(), disconnect)?;
-        let welcome = Frame::json(
-            FRAME_WELCOME,
-            &welcome_value(&self.config, hello, client_pid),
-        );
-        let overview = Frame::json(FRAME_EVENT, &inner.registry.overview_event());
-        if let Some(client) = inner.clients.get(&id) {
-            for frame in [welcome, overview] {
-                if let Ok(bytes) = frame.encode() {
-                    // Fresh queue, cap >> 2: cannot be full.
-                    let _ = client.tx.try_send(Arc::new(bytes));
+        let registered = {
+            let mut inner = self.inner.lock().unwrap();
+            let (id, rx) = Self::insert_client_locked(&mut inner, hello.client.clone(), disconnect, false)?;
+            let welcome = Frame::json(
+                FRAME_WELCOME,
+                &welcome_value(&self.config, hello, client_pid),
+            );
+            let overview = Frame::json(FRAME_EVENT, &inner.registry.overview_event());
+            if let Some(client) = inner.clients.get(&id) {
+                for frame in [welcome, overview] {
+                    if let Ok(bytes) = frame.encode() {
+                        // Fresh queue, cap >> 2: cannot be full.
+                        let _ = client.tx.try_send(Arc::new(bytes));
+                    }
                 }
             }
+            (id, rx)
+        };
+        // Remote directory resync for the new GUI client
+        // (daemon restart / GUI reconnect): cached nodes
+        // broadcast right after WELCOME + overview. Lazy
+        // start covers a persisted-own backend whose
+        // client is not up yet; official never starts here.
+        if let Some(remote) = self.ensure_remote_client() {
+            remote.refresh_directory(false);
         }
-        Some((id, rx))
+        Some(registered)
     }
 
     /// Remove a client: detach its sessions in the
@@ -807,9 +970,20 @@ impl Runtime {
     }
 
     fn send_error(&self, origin: Option<ClientId>, tag: &str, code: &str, message: &str) {
+        self.send_error_host(origin, &self.config.host.clone(), tag, code, message);
+    }
+
+    fn send_error_host(
+        &self,
+        origin: Option<ClientId>,
+        host: &str,
+        tag: &str,
+        code: &str,
+        message: &str,
+    ) {
         self.route_outcome(
             origin,
-            vec![error_event(&self.config.host, tag, code, message)],
+            vec![error_event(host, tag, code, message)],
         );
     }
 
@@ -819,6 +993,16 @@ impl Runtime {
     /// for in-process callers). Returns true when the
     /// command was `shutdown` and the daemon is stopping.
     pub fn handle_command(self: &Arc<Self>, origin: Option<ClientId>, cmd: &Value) -> bool {
+        // A companion-host peer (external client) reaches
+        // the local registry only: no daemon shutdown, no
+        // remote-backend control, no remote hosts.
+        let external_origin =
+            origin.is_some_and(|id| self.is_external_client(id));
+        if is_shutdown_cmd(cmd) && external_origin {
+            self.send_error(origin, "command", "forbidden",
+                            "远程配对设备不能关闭 daemon");
+            return false;
+        }
         if is_shutdown_cmd(cmd) {
             {
                 let mut inner = self.inner.lock().unwrap();
@@ -859,6 +1043,84 @@ impl Runtime {
         }
 
         let name = cmd["cmd"].as_str().unwrap_or("").to_string();
+        // Remote-backend control (GUI forwards its
+        // persisted remote_backend choice): start/stop the
+        // daemon-hosted companion client. Pipe clients
+        // only; the controller owns the identity store.
+        if name == "setRemoteBackend" {
+            if external_origin {
+                self.send_error(origin, "setRemoteBackend", "forbidden",
+                                "远程配对设备不能切换远程后端");
+                return false;
+            }
+            let backend = cmd["backend"].as_str().unwrap_or("");
+            let own = match backend {
+                "own" => true,
+                "official" => false,
+                _ => {
+                    self.send_error(origin, "setRemoteBackend",
+                                    "badBackend",
+                                    "backend 必须是 own 或 official");
+                    return false;
+                }
+            };
+            match self.remote_controller() {
+                Some(controller) => match controller(own) {
+                    Ok(()) => {
+                        self.route_outcome(
+                            origin,
+                            vec![json!({"event": "result", "host": "",
+                                         "tag": "setRemoteBackend",
+                                         "result": {"backend": backend}})],
+                        );
+                        if own {
+                            if let Some(remote) = self.remote_client() {
+                                remote.refresh_directory(true);
+                            }
+                        }
+                    }
+                    Err(message) => self.send_error(
+                        origin, "setRemoteBackend", "remoteBackend",
+                        &message),
+                },
+                None => self.send_error(
+                    origin, "setRemoteBackend", "remoteBackend",
+                    "自有 daemon 未启用远程 companion client"),
+            }
+            return false;
+        }
+        // Directory refresh rides along with the local
+        // overview below: GUI refreshNodes means both.
+        // External peers only ever see the local overview.
+        if name == "refreshNodes" && !external_origin {
+            if let Some(remote) = self.ensure_remote_client() {
+                remote.refresh_directory(true);
+            }
+        }
+        // Non-local host: the remote backend's command,
+        // never the local registry's (a fingerprint host
+        // must not create local sessions by accident).
+        let host = cmd["host"].as_str().unwrap_or("");
+        if !host.is_empty() && host != self.config.host && host != "local" {
+            if external_origin {
+                self.send_error_host(origin, host, "command", "forbidden",
+                                     "远程配对设备只能访问本机节点");
+                return false;
+            }
+            match self.ensure_remote_client() {
+                Some(remote) => {
+                    if let Err(message) = remote.handle_command(cmd) {
+                        self.send_error_host(
+                            origin, host, &name, "remoteCommand",
+                            &message);
+                    }
+                }
+                None => self.send_error_host(
+                    origin, host, &name, "remoteBackendOff",
+                    "远程后端未启用：自有 daemon companion client 未运行（设置 → 账户）"),
+            }
+            return false;
+        }
         let session = cmd["session"].as_str().unwrap_or("").to_string();
         let outcome = {
             let mut inner = self.inner.lock().unwrap();
@@ -966,6 +1228,25 @@ impl Runtime {
     /// is worse, matching the registry's JSON input rule.
     pub fn handle_input(&self, session: &str, data: Vec<u8>) {
         if data.is_empty() || self.inner.lock().unwrap().shutting_down {
+            return;
+        }
+        // Remote input encodes the session as
+        // `host\u{1f}session` (own_client input_key); the
+        // companion-host channel rejects that encoding
+        // before calling here (own_host), so only pipe
+        // GUI clients can address remote sessions. The
+        // unit separator cannot appear in a fingerprint or
+        // a session id, so the split is unambiguous. A
+        // local/empty host part falls through to the local
+        // session named after the separator.
+        if let Some((host, remote_session)) = session.split_once('\u{1f}') {
+            if !host.is_empty() && host != self.config.host && host != "local" {
+                if let Some(remote) = self.ensure_remote_client() {
+                    remote.handle_input(host, remote_session, data);
+                }
+                return;
+            }
+            self.enqueue_input(remote_session, data);
             return;
         }
         self.enqueue_input(session, data);
@@ -1207,6 +1488,18 @@ impl Runtime {
     /// gone), so nothing outlives the process exit that
     /// normally follows.
     pub fn shutdown(&self) {
+        // Stop the remote companion client (detach remote
+        // channels cleanly); the persisted backend choice
+        // is untouched, so the next daemon start brings it
+        // back when it is `own`.
+        if self.remote_client().is_some() {
+            if let Some(controller) = self.remote_controller() {
+                if let Err(e) = controller(false) {
+                    eprintln!("[runner-qt daemon] remote client stop: {e}");
+                }
+            }
+            self.install_remote_client(None);
+        }
         // Snapshot before killing: sessions list again
         // (stopped/resumable) on the next daemon start.
         self.persist_sessions_on_shutdown();
@@ -2174,6 +2467,179 @@ mod tests {
         client.peer.1.notify_all();
         thread.join().unwrap();
         assert_eq!(runtime.client_count(), 0);
+    }
+
+    #[derive(Default)]
+    struct FakeRemote {
+        commands: Mutex<Vec<Value>>,
+        inputs: Mutex<Vec<(String, String, Vec<u8>)>>,
+        refreshes: Mutex<Vec<bool>>,
+    }
+
+    impl RemoteBackend for FakeRemote {
+        fn handle_command(&self, cmd: &Value) -> Result<(), String> {
+            if cmd["cmd"].as_str() == Some("bogus") {
+                return Err("未知命令：bogus".into());
+            }
+            self.commands.lock().unwrap().push(cmd.clone());
+            Ok(())
+        }
+        fn handle_input(&self, host: &str, session: &str, data: Vec<u8>) {
+            self.inputs
+                .lock()
+                .unwrap()
+                .push((host.into(), session.into(), data));
+        }
+        fn refresh_directory(&self, force: bool) {
+            self.refreshes.lock().unwrap().push(force);
+        }
+    }
+
+    const REMOTE_HOST: &str = "300c 9c96 03b9 2a4b 39ed";
+
+    #[test]
+    fn remote_host_commands_dispatch_to_backend() {
+        let runtime = test_runtime();
+        let (gui, rx_gui) = runtime.register_client("gui", None).unwrap();
+        let fake = Arc::new(FakeRemote::default());
+        runtime.install_remote_client(Some(fake.clone()));
+
+        // Remote host: backend, not the local registry.
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "createChat", "host": REMOTE_HOST,
+                    "cols": 100, "rows": 30}),
+        );
+        assert_eq!(fake.commands.lock().unwrap().len(), 1);
+        assert!(drain(&rx_gui).is_empty());
+        // Local host stays local (overview via refreshNodes).
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "refreshNodes", "host": ""}),
+        );
+        assert_eq!(event_names(&drain(&rx_gui)), ["overview"]);
+        // refreshNodes also refreshes the remote directory.
+        assert_eq!(*fake.refreshes.lock().unwrap(), [true]);
+        // Backend refusal surfaces as an error for that host.
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "bogus", "host": REMOTE_HOST}),
+        );
+        let events = drain(&rx_gui);
+        assert_eq!(event_names(&events), ["error"]);
+        assert_eq!(events[0]["host"], REMOTE_HOST);
+        assert_eq!(events[0]["code"], "remoteCommand");
+        // Encoded remote input reaches the backend; plain
+        // input stays local (dropped: no such session).
+        runtime.handle_input(
+            &format!("{REMOTE_HOST}\u{1f}s1"),
+            b"ls\r".to_vec(),
+        );
+        runtime.handle_input("s1", b"ls\r".to_vec());
+        assert_eq!(
+            *fake.inputs.lock().unwrap(),
+            [(REMOTE_HOST.to_string(), "s1".to_string(), b"ls\r".to_vec())]
+        );
+    }
+
+    #[test]
+    fn remote_command_without_backend_errors() {
+        let runtime = test_runtime();
+        let (gui, rx_gui) = runtime.register_client("gui", None).unwrap();
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "connect", "host": REMOTE_HOST}),
+        );
+        let events = drain(&rx_gui);
+        assert_eq!(event_names(&events), ["error"]);
+        assert_eq!(events[0]["host"], REMOTE_HOST);
+        assert_eq!(events[0]["code"], "remoteBackendOff");
+    }
+
+    #[test]
+    fn set_remote_backend_drives_controller() {
+        let runtime = test_runtime();
+        let (gui, rx_gui) = runtime.register_client("gui", None).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = calls.clone();
+            let runtime2 = runtime.clone();
+            runtime.install_remote_controller(Arc::new(move |own| {
+                calls.lock().unwrap().push(own);
+                if own {
+                    runtime2.install_remote_client(Some(
+                        Arc::new(FakeRemote::default()),
+                    ));
+                } else {
+                    runtime2.install_remote_client(None);
+                }
+                Ok(())
+            }));
+        }
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "setRemoteBackend", "backend": "own"}),
+        );
+        let events = drain(&rx_gui);
+        assert_eq!(event_names(&events), ["result"]);
+        assert_eq!(events[0]["tag"], "setRemoteBackend");
+        assert_eq!(events[0]["result"]["backend"], "own");
+        assert!(runtime.remote_client().is_some());
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "setRemoteBackend", "backend": "official"}),
+        );
+        assert_eq!(event_names(&drain(&rx_gui)), ["result"]);
+        assert!(runtime.remote_client().is_none());
+        assert_eq!(*calls.lock().unwrap(), [true, false]);
+        // Bad backend value: error, controller untouched.
+        runtime.handle_command(
+            Some(gui),
+            &json!({"cmd": "setRemoteBackend", "backend": "bogus"}),
+        );
+        let events = drain(&rx_gui);
+        assert_eq!(events[0]["code"], "badBackend");
+        assert_eq!(*calls.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn external_clients_never_see_remote() {
+        let runtime = test_runtime();
+        let (gui, rx_gui) = runtime.register_client("gui", None).unwrap();
+        let (peer, rx_peer) =
+            runtime.register_external_client("companion-x").unwrap();
+        let fake = Arc::new(FakeRemote::default());
+        runtime.install_remote_client(Some(fake.clone()));
+
+        // Broadcast events go to pipe clients only.
+        runtime.broadcast_event(
+            json!({"event": "nodes", "hosts": [], "selfId": ""}),
+        );
+        assert_eq!(event_names(&drain(&rx_gui)), ["nodes"]);
+        assert!(drain(&rx_peer).is_empty());
+        // A paired peer cannot drive remote hosts, switch
+        // the backend, or shut the daemon down.
+        for cmd in [
+            json!({"cmd": "connect", "host": REMOTE_HOST}),
+            json!({"cmd": "setRemoteBackend", "backend": "own"}),
+            json!({"cmd": "shutdown", "host": "local"}),
+        ] {
+            assert!(!runtime.handle_command(Some(peer), &cmd));
+            let events = drain(&rx_peer);
+            assert_eq!(event_names(&events), ["error"], "{cmd}");
+            assert_eq!(events[0]["code"], "forbidden", "{cmd}");
+        }
+        assert!(fake.commands.lock().unwrap().is_empty());
+        assert!(!runtime.is_shutting_down());
+        // Peer refreshNodes is local overview only: no
+        // remote directory refresh.
+        runtime.handle_command(
+            Some(peer),
+            &json!({"cmd": "refreshNodes", "host": "local"}),
+        );
+        assert_eq!(event_names(&drain(&rx_peer)), ["overview"]);
+        assert!(fake.refreshes.lock().unwrap().is_empty());
+        let _ = gui;
     }
 
     #[test]

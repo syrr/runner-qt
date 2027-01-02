@@ -594,6 +594,38 @@ void MainWindow::openSettings(int page) {
         row->addStretch();
         dLayout->addLayout(row);
     }
+    {
+        auto *heading = sectionHeading("远程后端", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *remoteCombo = new QComboBox(directPage);
+        remoteCombo->setFixedWidth(settings_logic::kInputWidth);
+        remoteCombo->addItems(
+            {"官方 Runner（委托，默认）", "自有 companion client"});
+        remoteCombo->setCurrentIndex(settings_logic::backendIndex(
+            remoteBackend_.toStdString()));
+        connect(remoteCombo, &QComboBox::currentIndexChanged,
+                this, [this](int index) {
+            remoteBackend_ = QString::fromStdString(
+                settings_logic::backendName(index));
+            saveSettingChecked("backend/remoteMode", remoteBackend_);
+            sendCommand({{"cmd", "setRemoteBackend"},
+                         {"backend", remoteBackend_}});
+            if (rebuildDirectTable_) rebuildDirectTable_();
+            refreshSessionUi();
+            showToast(remoteBackend_ == "own"
+                ? "远程已切换到自有 companion client（需自有身份配对）"
+                : "远程已切换到官方 Runner 委托");
+        });
+        dLayout->addWidget(remoteCombo);
+        auto *note = new QLabel(
+            "自有 client 在自有 daemon 内运行，复用其身份与配对；"
+            "同一节点只走一条路。切回委托不删除自有配对。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+    }
     // Companion host (own-daemon P1): the own daemon can
     // serve this machine to other devices directly and/or
     // via relay. Persisted in core state (authoritative
