@@ -165,7 +165,8 @@ inline void sendInput(const QString &host, const QString &session,
              size_t(data.size()));
 }
 inline int framelessMessage(QWidget *parent, const QString &title,
-                            const QString &text, const QStringList &buttons) {
+                            const QString &text, const QStringList &buttons,
+                            bool *dontAskOut = nullptr) {
     frameless::Dialog dialog(parent, title);
     dialog.setMinimumWidth(360);
     auto *body = new QWidget(&dialog);
@@ -174,6 +175,11 @@ inline int framelessMessage(QWidget *parent, const QString &title,
     auto *label = new QLabel(text, body);
     label->setWordWrap(true);
     layout->addWidget(label);
+    QCheckBox *dontAsk = nullptr;
+    if (dontAskOut) {
+        dontAsk = new QCheckBox("不再询问", body);
+        layout->addWidget(dontAsk);
+    }
     auto *row = new QHBoxLayout;
     row->addStretch();
     int result = -1;
@@ -186,6 +192,7 @@ inline int framelessMessage(QWidget *parent, const QString &title,
     layout->addLayout(row);
     dialog.contentLayout()->addWidget(body);
     dialog.exec();
+    if (dontAskOut) *dontAskOut = dontAsk && dontAsk->isChecked();
     return result;
 }
 
@@ -228,6 +235,33 @@ struct PendingNotification {
 inline bool syncSettings(QSettings &settings) {
     settings.sync();
     return settings.status() == QSettings::NoError;
+}
+
+// Stop/archive confirmation gate (boss 2027-01-02): the
+// Settings checkbox and this dialog's 不再询问 checkbox
+// share settings_logic::kConfirmStopArchiveKey -- one
+// property for both actions and both surfaces. Off means
+// execute directly; ticking 不再询问 and confirming turns
+// it off (cancelling saves nothing, like confirmClosePanes).
+inline bool confirmStopArchive(QWidget *parent, const QString &title,
+                               const QString &text,
+                               const QString &actionLabel) {
+    const QString key =
+        QString::fromLatin1(settings_logic::kConfirmStopArchiveKey);
+    if (!QSettings()
+             .value(key, settings_logic::kConfirmStopArchiveDefault)
+             .toBool())
+        return true;
+    bool dontAsk = false;
+    if (framelessMessage(parent, title, text,
+                         {actionLabel, "取消"}, &dontAsk) != 0)
+        return false;
+    if (dontAsk) {
+        QSettings settings;
+        settings.setValue(key, false);
+        syncSettings(settings);
+    }
+    return true;
 }
 
 // Custom agent presets / terminal definitions (Settings,

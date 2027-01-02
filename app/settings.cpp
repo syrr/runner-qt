@@ -260,6 +260,29 @@ void MainWindow::openSettings(int page) {
         generalLayout->addWidget(startHead);
     }
     generalLayout->addWidget(restoreCheck);
+    {
+        auto *confirmHead = sectionHeading("操作确认", generalContent);
+        confirmHead->setContentsMargins(0, 18, 0, 2);
+        generalLayout->addWidget(confirmHead);
+    }
+    // Same property as the stop/archive dialogs' 不再询问
+    // checkbox (boss 2027-01-02): one key for both actions
+    // and both surfaces, default on.
+    auto *confirmStopArchiveCheck = new QCheckBox(
+        "停止/归档会话前确认", generalContent);
+    confirmStopArchiveCheck->setChecked(
+        settings.value(settings_logic::kConfirmStopArchiveKey,
+                       settings_logic::kConfirmStopArchiveDefault)
+            .toBool());
+    confirmStopArchiveCheck->setToolTip(
+        "关闭后停止、归档会话直接执行，不再弹出确认对话框；"
+        "确认对话框中勾选「不再询问」也会关闭此项");
+    connect(confirmStopArchiveCheck, &QCheckBox::toggled, this,
+            [saveSetting](bool on) {
+                saveSetting(settings_logic::kConfirmStopArchiveKey,
+                            on);
+            });
+    generalLayout->addWidget(confirmStopArchiveCheck);
     generalLayout->addStretch(1);
     makeScrollPage(generalContent, settings_logic::kGeneralPage);
     // 终端 page (scheme B, v0.23.9): 终端 groups first

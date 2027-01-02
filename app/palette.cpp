@@ -734,7 +734,7 @@ QVector<PaletteItem> MainWindow::buildPaletteItems() {
             add("切换分屏焦点", "操作", "Ctrl+Shift+[ / ]", QIcon(),
                 "focus pane 分屏焦点", [this] { cyclePane(1); });
         }
-        add("停止当前会话…", "操作 · 停止前确认，并关闭其标签", "Ctrl+Shift+X",
+        add("停止当前会话…", "操作 · 停止并关闭其标签（确认可在设置关闭）", "Ctrl+Shift+X",
             QIcon(), "stop session 停止会话",
             [this] { stopFocusedSession(); });
         add("恢复当前会话", "操作 · 已停止时恢复", "Ctrl+Shift+R",

@@ -133,8 +133,23 @@ int main() {
         // Close-tab default Alt+W, stop removes tab (2027-01-01).
         CHECK(code.find("Alt+F") == std::string::npos);
         CHECK(code.find("并关闭其标签") != std::string::npos);
+        // Stop/archive confirm (boss 2027-01-02): Settings
+        // checkbox and dialog 不再询问 share one property --
+        // both surfaces reference the shared key constant,
+        // neither hard-codes the literal key.
+        CHECK(code.find("停止/归档会话前确认") != std::string::npos);
+        CHECK(countOf("kConfirmStopArchiveKey") >= 2);
+        CHECK(code.find("window/confirmStopArchive") ==
+              std::string::npos);
+        CHECK(code.find("confirmStopArchive(this, \"停止会话\"") !=
+              std::string::npos);
+        CHECK(code.find("confirmStopArchive(this, \"归档会话\"") !=
+              std::string::npos);
     }
 #endif
+    CHECK(std::string(kConfirmStopArchiveKey) ==
+          "window/confirmStopArchive");
+    CHECK(kConfirmStopArchiveDefault);
     // Account user/login status (boss 2026-12-31).
     CHECK(accountSignedIn("connected"));
     CHECK(accountSignedIn("paused"));

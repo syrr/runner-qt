@@ -631,7 +631,7 @@ tab/split layout persist across restarts.
 | Ctrl+Tab / Ctrl+Shift+Tab | 下一个 / 上一个标签 |
 | Alt+W | 关闭当前标签（仅分离，不结束会话） |
 | Ctrl+Shift+Z | 恢复最近关闭的标签（连按逐个恢复，含分屏；仅本次运行内） |
-| Ctrl+Shift+X | 停止当前会话并关闭其标签（与官方 Runner 一致；停止前确认，会话保留） |
+| Ctrl+Shift+X | 停止当前会话并关闭其标签（与官方 Runner 一致；停止前确认（设置可关闭），会话保留） |
 | Ctrl+Shift+R | 恢复当前会话（已停止时；与官方 Runner 一致） |
 | Ctrl+Shift+\\ | 向右分屏（选择会话） |
 | Ctrl+Shift+- | 向下分屏（选择会话） |

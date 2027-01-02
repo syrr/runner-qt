@@ -4038,8 +4038,7 @@ void MainWindow::stopSession(const ChatInfo &chat) {
     if (chat.isMissionMember())
         text += "\n这是 Mission「" + chat.missionTitle +
                 "」的成员，停止可能影响该 Mission。";
-    if (framelessMessage(this, "停止会话", text,
-                         {"停止", "取消"}) != 0)
+    if (!confirmStopArchive(this, "停止会话", text, "停止"))
         return;
     sendCommand({{"cmd", "stopSession"}, {"host", chat.host},
                  {"session", chat.session}});
@@ -4274,16 +4273,22 @@ void MainWindow::addSessionActions(QMenu &menu, const ChatInfo &chat,
         addDeferredAction(menu,
             shell ? "关闭终端（不归档）…" : "归档会话…",
             [this, chat, shell] {
-            if (framelessMessage(this,
-                    shell ? "关闭终端" : "归档会话",
-                    shell ? "关闭终端「" + chat.title +
-                                "」？终端不支持归档，关闭后"
-                                "会话结束且不可恢复。"
-                          : "归档会话「" + chat.title +
-                                "」？归档不是删除，会话将"
-                                "移入已归档。",
-                    {shell ? "关闭终端" : "归档", "取消"}) == 0 &&
-                ensureConnected(chat.host))
+            // Archive shares the stop/archive confirm
+            // property (boss 2027-01-02); closing a shell
+            // terminal is irreversible (no restore), so it
+            // always confirms regardless of that setting.
+            const bool confirmed = shell
+                ? framelessMessage(this, "关闭终端",
+                        "关闭终端「" + chat.title +
+                            "」？终端不支持归档，关闭后"
+                            "会话结束且不可恢复。",
+                        {"关闭终端", "取消"}) == 0
+                : confirmStopArchive(this, "归档会话",
+                        "归档会话「" + chat.title +
+                            "」？归档不是删除，会话将"
+                            "移入已归档。",
+                        "归档");
+            if (confirmed && ensureConnected(chat.host))
                 sendCommand({{"cmd", "deleteChat"},
                              {"host", chat.host},
                              {"tab", chat.tab},

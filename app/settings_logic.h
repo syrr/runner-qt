@@ -29,6 +29,16 @@ inline constexpr int kAboutPage = 6;
 // 240px truncated "Sarasa Fixed Slab SC Nerd Font").
 inline constexpr int kInputWidth = 300;
 
+// Stop/archive confirmation (boss 2027-01-02): one shared
+// property for both actions. The Settings checkbox
+// （停止/归档会话前确认） and the confirmation dialog's
+// 不再询问 checkbox read/write this same key; unchecked in
+// Settings (or 不再询问 ticked in the dialog) means stop and
+// archive execute directly with no confirmation. Default on.
+inline constexpr const char *kConfirmStopArchiveKey =
+    "window/confirmStopArchive";
+inline constexpr bool kConfirmStopArchiveDefault = true;
+
 inline std::vector<std::string> categories() {
     return {"通用", "终端", "智能体", "账户", "通知", "快捷键", "关于"};
 }
@@ -58,7 +68,7 @@ fullShortcuts() {
         {"Ctrl+Tab / Ctrl+Shift+Tab", "下一个 / 上一个标签"},
         {"Alt+W", "关闭当前标签（仅分离，不结束会话）"},
         {"Ctrl+Shift+Z", "恢复最近关闭的标签（连按逐个恢复，含分屏；仅本次运行内）"},
-        {"Ctrl+Shift+X", "停止当前会话并关闭其标签（与官方 Runner 一致；停止前确认，会话保留）"},
+        {"Ctrl+Shift+X", "停止当前会话并关闭其标签（与官方 Runner 一致；停止前确认（设置可关闭），会话保留）"},
         {"Ctrl+Shift+R", "恢复当前会话（已停止时；与官方 Runner 一致）"},
         {"Ctrl+Shift+\\", "向右分屏（选择会话）"},
         {"Ctrl+Shift+-", "向下分屏（选择会话）"},
