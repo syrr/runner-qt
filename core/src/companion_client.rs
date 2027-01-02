@@ -1686,6 +1686,8 @@ struct Channel {
     attach: AttachTracker,
     pending: BTreeMap<u64, Pending>,
     last_frame_at: Instant,
+    last_ping_at: Option<Instant>,
+    input_stall_warned: bool,
     ping: Option<PingState>,
     latency: LatencyTracker,
     connected_since: Instant,
@@ -1720,6 +1722,8 @@ impl Channel {
             attach: AttachTracker::new(),
             pending: BTreeMap::new(),
             last_frame_at: Instant::now(),
+            last_ping_at: None,
+            input_stall_warned: false,
             ping: None,
             latency: LatencyTracker::new(),
             connected_since: Instant::now(),
@@ -3265,6 +3269,7 @@ impl HostWorker {
         match result {
             Ok(()) => {
                 if let Some(channel) = &mut self.channel {
+                    channel.last_ping_at = Some(sent_at);
                     channel.ping =
                         Some(PingState { id, sent_at, companion });
                 }
@@ -4094,6 +4099,13 @@ impl HostWorker {
                     .as_ref()
                     .map(|c| c.route)
                     .unwrap_or(RouteKind::Relay);
+                crate::local::diag(&format!(
+                    "companion latency host={} route={} rtt={}ms ewma={}ms",
+                    self.host,
+                    route_str(route),
+                    rtt_ms,
+                    ewma_ms
+                ));
                 self.ctx.emit(ClientEvent::Latency {
                     host: self.host.clone(),
                     route,
@@ -4461,11 +4473,64 @@ impl HostWorker {
             }
         } else if now.duration_since(last_frame)
             >= self.ctx.config.idle_ping
+            || self
+                .channel
+                .as_ref()
+                .map(|c| {
+                    c.last_ping_at
+                        .map(|at| {
+                            now.duration_since(at)
+                                >= self.ctx.config.idle_ping
+                        })
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false)
         {
+            // Ping every idle_ping even under traffic
+            // (upstream 5 s interval): RTT samples in
+            // local-attach.log distinguish relay RTT from
+            // local queueing, and a fake-dead channel is
+            // detected while output is flowing too.
             self.send_ping();
             if self.channel.is_none() {
                 return;
             }
+        }
+        // Input stall visibility: an input ack pending
+        // >3 s means the host/relay is not answering;
+        // warn once per episode instead of silent
+        // no-response (boss真机 2027-01-02).
+        if let Some(channel) = &mut self.channel {
+            if !channel
+                .pending
+                .values()
+                .any(|p| p.kind == PendingKind::Input)
+            {
+                channel.input_stall_warned = false;
+            }
+        }
+        let stalled = self.channel.as_ref().map(|c| {
+            !c.input_stall_warned
+                && c.pending.values().any(|p| {
+                    p.kind == PendingKind::Input
+                        && now.duration_since(p.sent_at)
+                            >= Duration::from_secs(3)
+                })
+        }).unwrap_or(false);
+        if stalled {
+            if let Some(channel) = &mut self.channel {
+                channel.input_stall_warned = true;
+            }
+            crate::local::diag(&format!(
+                "companion input_stall host={} pending_input_age>=3s",
+                self.host
+            ));
+            self.ctx.emit(ClientEvent::Warning {
+                host: Some(self.host.clone()),
+                tag: "input".into(),
+                code: "inputStall".into(),
+                message: "远端无响应，正在等待连接恢复".into(),
+            });
         }
         // Higher-route probe.
         self.tick_probe(now);

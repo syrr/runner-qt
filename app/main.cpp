@@ -435,7 +435,17 @@ void MainWindow::onEvent(const QJsonObject &ev) {
         hostCatalogAgents_[host] = allowed;
         if (picker_ && picker_->isVisible()) refreshPicker();
     } else if (type == "hostState") {
-        hostStates_[host] = ev["state"].toString();
+        const QString prevState = hostStates_.value(host);
+        const QString newState = ev["state"].toString();
+        if (host != "local" && prevState != newState &&
+            (newState == "reconnecting" ||
+             newState == "connecting") &&
+            prevState == "connected" && isVisible())
+            showToast("远端连接中断，正在重连…");
+        if (host != "local" && newState == "connected" &&
+            prevState == "reconnecting" && isVisible())
+            showToast("远端已重连");
+        hostStates_[host] = newState;
         hostMessages_[host] = ev["message"].toString();
         hostRoutes_[host] = ev["route"].toString();
         if (host == "local") {
@@ -843,6 +853,9 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 showToast("已恢复归档会话，正在打开…");
             }
         }
+    } else if (type == "warning") {
+        if (isVisible())
+            showToast(ev["message"].toString());
     } else if (type == "error") {
         QString tag = ev["tag"].toString();
         if (tag == "restart") {
