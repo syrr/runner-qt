@@ -515,14 +515,31 @@ impl Shared {
             // activated in the store; push the fresh
             // state so an open Settings page flips from
             // 未激活 to 已激活 without a manual refresh.
+            let shared2 = shared.clone();
             let on_activated: Arc<dyn Fn() + Send + Sync> =
                 Arc::new(move || {
                     shared.broadcast_enrollment_status();
                     shared.runtime.refresh_remote_directory();
                 });
+            // Relay connect failures were eprintln-only
+            // (invisible in GUI; hub stayed offline with
+            // no reason). Surface the stage + next action
+            // on the enrollment event; run_host dedupes
+            // repeats so reconnect backoff cannot spam.
+            let on_relay_error: Arc<dyn Fn(String) + Send + Sync> =
+                Arc::new(move |detail| {
+                    let mut event =
+                        shared2.enrollment_status_event();
+                    event["error"] = json!(format!(
+                        "companion host relay 连接失败：{detail}。\
+                         未激活前 hub 显示 offline；检查网络后\
+                         重启自有 daemon，仍失败请注销后重新注册"
+                    ));
+                    shared2.broadcast_enrollment(event);
+                });
             if let Err(e) = run_host(
                 runtime, stop, relay_stop, direct, store, link,
-                on_activated)
+                on_activated, on_relay_error)
             {
                 eprintln!("[runner-qt companion] {e}");
             }
@@ -1477,7 +1494,8 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
             direct: Option<String>,
             store: Arc<Mutex<IdentityStore>>,
             link: Arc<Mutex<LinkWindow>>,
-            on_activated: Arc<dyn Fn() + Send + Sync>)
+            on_activated: Arc<dyn Fn() + Send + Sync>,
+            on_relay_error: Arc<dyn Fn(String) + Send + Sync>)
     -> Result<(), String> {
     let private = {
         let mut store = store.lock().unwrap();
@@ -1511,6 +1529,7 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
     // confirm / resume waits before connecting.
     let host_info = host_info();
     let mut attempt = 0u32;
+    let mut last_relay_error: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {
         let enrollment = { store.lock().unwrap().enrollment() };
         let Some(enr) = enrollment else {
@@ -1525,6 +1544,7 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
         match connect_relay_host(&cfg, &enr.origin, &enr.relay_url, &credential, Duration::from_secs(15)) {
             Ok(mut ws) => { ws.set_write_timeout(Some(Duration::from_secs(10)));
                 attempt = 0;
+                last_relay_error = None;
                 let (tx, rx) = std::sync::mpsc::channel::<RelayWelcome>();
                 let store2 = store.clone();
                 let on_activated = on_activated.clone();
@@ -1541,7 +1561,14 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
                 eprintln!("[runner-qt companion] relay ended {end:?}");
                 if matches!(end, RelayEnd::Closed { code: Some(4001|4003), .. }) { break; }
             }
-            Err(e) => eprintln!("[runner-qt companion] relay connect {e}"),
+            Err(e) => {
+                eprintln!("[runner-qt companion] relay connect {e}");
+                let detail = redact(&e.to_string());
+                if last_relay_error.as_deref() != Some(&detail) {
+                    last_relay_error = Some(detail.clone());
+                    on_relay_error(detail);
+                }
+            }
         }
         if relay_stop.load(Ordering::SeqCst) {
             // Paused/signing out: no reconnect backoff,

@@ -153,6 +153,19 @@ pub enum ClientError {
     /// No enrollment credential in the store (relay/directory
     /// need one; pure direct pairing/connect does not).
     NoCredential,
+    /// Enrollment exists but the credential has not been
+    /// activated by a first relay-host welcome yet. Hub
+    /// rejects directory RPCs with 401 in this state
+    /// (boss真机 2027-01-02), and upstream gates its
+    /// directory on signed_in (Connected/Connecting/
+    /// Reconnecting/Paused), so never spend the credential
+    /// before activation.
+    NotActivated,
+    /// Hub answered the directory RPC with 401 although a
+    /// (supposedly activated) credential was presented:
+    /// credential revoked/expired server-side. Carries the
+    /// redacted hub detail.
+    DirectoryUnauthorized(String),
     NotConnected(Fingerprint),
     FeatureMissing(Feature),
     QueueFull(&'static str),
@@ -202,6 +215,10 @@ impl ClientError {
             ClientError::Timeout(_) => "timeout",
             ClientError::NotPaired(_) => "notPaired",
             ClientError::NoCredential => "noCredential",
+            ClientError::NotActivated => "notActivated",
+            ClientError::DirectoryUnauthorized(_) => {
+                "unauthenticated"
+            }
             ClientError::NotConnected(_) => "notConnected",
             ClientError::FeatureMissing(_) => "featureMissing",
             ClientError::QueueFull(_) => "queueFull",
@@ -258,6 +275,25 @@ impl fmt::Display for ClientError {
             }
             ClientError::NoCredential => {
                 write!(f, "no enrollment credential in store")
+            }
+            ClientError::NotActivated => {
+                write!(
+                    f,
+                    "自有身份已注册但未激活：启用 companion \
+                     host 并重启自有 daemon，完成首次 relay \
+                     连接后再查远程节点"
+                )
+            }
+            ClientError::DirectoryUnauthorized(detail) => {
+                write!(
+                    f,
+                    "hub 拒绝账号目录查询 ListAccountHosts\
+                     （HTTP 401）：自有身份凭据未激活或已失效。\
+                     先启用 companion host 并重启自有 daemon \
+                     完成首次 relay 连接；仍失败请在设置 → \
+                     账户注销后重新注册。（{}）",
+                    hub::redact(detail)
+                )
             }
             ClientError::NotConnected(fp) => {
                 write!(f, "host {fp} is not connected")
@@ -1226,6 +1262,10 @@ pub fn reconnect_decision(err: &ClientError) -> ReconnectDecision {
         } => ReconnectDecision::Park(NeedsPairing),
         // Credential/account problems: retrying hammers hub.
         ClientError::NoCredential => ReconnectDecision::Park(Parked),
+        ClientError::NotActivated => ReconnectDecision::Park(Parked),
+        ClientError::DirectoryUnauthorized(_) => {
+            ReconnectDecision::Park(Parked)
+        }
         ClientError::RelayClose {
             close: RelayClientClose::Unauthenticated,
             ..
@@ -1540,7 +1580,18 @@ impl DirectoryFetcher for HubDirectoryFetcher {
             origin,
             CredentialRef::new(origin.as_str()),
         );
-        let body = execute_rpc(&self.transport, &request, Some(&credential))?;
+        let body = execute_rpc(&self.transport, &request, Some(&credential))
+            .map_err(|e| match &e {
+                // Name the RPC/stage and next action instead
+                // of surfacing the raw hub line (boss真机
+                // 2027-01-02: bare "hub rpc HTTP 401 ...").
+                TransportError::HttpStatus { status: 401, .. } => {
+                    ClientError::DirectoryUnauthorized(
+                        hub::redact(&e.to_string()),
+                    )
+                }
+                _ => ClientError::Transport(e),
+            })?;
         Ok(hub::parse_list_account_hosts(&body)?)
     }
 }
@@ -5197,6 +5248,24 @@ mod tests {
             park(&ClientError::Timeout("x")),
             ReconnectDecision::Retry
         );
+        // Unactivated / directory-401 credentials park
+        // instead of hammering hub; text names the RPC
+        // stage and next action (boss HP 2027-01-02).
+        assert_eq!(
+            park(&ClientError::NotActivated),
+            ReconnectDecision::Park(Parked)
+        );
+        let unauthorized = ClientError::DirectoryUnauthorized(
+            "hub rpc HTTP 401 (Unauthenticated): sign-in".into(),
+        );
+        assert_eq!(park(&unauthorized), ReconnectDecision::Park(Parked));
+        assert_eq!(unauthorized.code(), "unauthenticated");
+        let text = unauthorized.to_string();
+        assert!(text.contains("ListAccountHosts"), "{text}");
+        assert!(text.contains("重启自有 daemon"), "{text}");
+        assert!(ClientError::NotActivated
+            .to_string()
+            .contains("未激活"));
         // Representative error prefers the parking verdict.
         let err = representative_error(vec![
             (RouteKind::Lan, ClientError::Timeout("lan")),

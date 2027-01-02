@@ -150,11 +150,19 @@ impl ClientStore for IdentityClientStore {
         &self,
         origin: &Origin,
     ) -> ClientResult<Option<Zeroizing<String>>> {
-        Ok(self
-            .identity
-            .lock()
-            .unwrap()
-            .credential_for_origin(origin))
+        let store = self.identity.lock().unwrap();
+        // Gate on activation, mirroring upstream signed_in:
+        // before the first relay-host welcome the hub
+        // rejects this credential (directory 401 on boss
+        // HP, 2027-01-02), so report the actionable state
+        // instead of spending it. Paused-after-activation
+        // still counts (upstream includes Paused).
+        if let Some(enr) = store.enrollment() {
+            if enr.origin == *origin && !enr.activated {
+                return Err(ClientError::NotActivated);
+            }
+        }
+        Ok(store.credential_for_origin(origin))
     }
 
     fn client_key(
@@ -1262,5 +1270,56 @@ mod tests {
         assert_eq!(ev["event"], "hostState");
         assert_eq!(ev["state"], "needsPin");
         assert_eq!(ev["host"], fp().as_str());
+    }
+
+    #[test]
+    fn credential_gated_until_activated() {
+        // Boss HP 2027-01-02: enrolled (hub offline),
+        // switched to own companion, directory RPC spent
+        // the unactivated credential and hub answered
+        // 401. The client store must refuse it with the
+        // actionable NotActivated state until the first
+        // relay welcome marks activation.
+        let dir = temp_dir("not-activated");
+        let identity = Arc::new(Mutex::new(
+            IdentityStore::open_in_dir(&dir).unwrap(),
+        ));
+        let origin = Origin::default_hub();
+        let credential = format!("rhc_{}", "a".repeat(43));
+        {
+            let mut store = identity.lock().unwrap();
+            store.load_or_create_host_identity(1).unwrap();
+            let approved = crate::hub::ApprovedEnrollment {
+                host_id: "host-1".into(),
+                relay_url: format!("{}/relay/host", origin.as_str())
+                    .replace("https://", "wss://"),
+                account: crate::hub::Account {
+                    username: "hhh".into(),
+                    display_name: "h".into(),
+                },
+                claim_expires_at: "2027-01-03T00:00:00Z".into(),
+            };
+            store
+                .store_enrollment_paused(
+                    &origin, &approved, &credential, false, true,
+                )
+                .unwrap();
+        }
+        let client =
+            IdentityClientStore::new(identity.clone(), dir.clone());
+        match client.credential(&origin) {
+            Err(ClientError::NotActivated) => {}
+            _ => panic!("expected NotActivated"),
+        }
+        identity
+            .lock()
+            .unwrap()
+            .mark_enrollment_activated(Some("HP"))
+            .unwrap();
+        assert_eq!(
+            client.credential(&origin).unwrap().unwrap().as_str(),
+            credential.as_str()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
