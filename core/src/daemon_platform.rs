@@ -290,6 +290,47 @@ pub fn resolve_program(
     exact_fallback
 }
 
+/// Whether `launch.program` resolves to a real file the
+/// same way spawn resolves it (preset env overlay wins
+/// over the daemon environment for PATH/PATHEXT). Backs
+/// the companion catalog's `available` flag; resolution
+/// only, nothing is executed. Windows uses the exact
+/// PATH+PATHEXT rules of [`resolve_program`]; other
+/// platforms (dev/test only -- the daemon ships on
+/// Windows) fall back to a POSIX PATH search.
+pub fn program_available(launch: &LaunchSpec) -> bool {
+    let env_get = |key: &str| -> Option<String> {
+        launch
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var(key).ok())
+    };
+    if cfg!(windows) {
+        return resolve_program(
+            &launch.program,
+            env_get("PATH").as_deref(),
+            env_get("PATHEXT").as_deref(),
+            |candidate| std::path::Path::new(candidate).is_file(),
+        )
+        .is_some();
+    }
+    let program = launch.program.trim().trim_matches('"');
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return std::path::Path::new(program).is_file();
+    }
+    env_get("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .any(|dir| std::path::Path::new(dir).join(program).is_file())
+}
+
 /// `launch` with `program` replaced by its resolved path,
 /// so `LaunchSpec::windows_command_line` sees the real
 /// extension and applies the `cmd.exe /d /c` batch wrapper

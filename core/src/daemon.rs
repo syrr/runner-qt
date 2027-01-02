@@ -1043,6 +1043,56 @@ impl Registry {
                "overview": self.overview()})
     }
 
+    /// Companion `catalog` result, official shape
+    /// (upstream `companion/actions.rs::Catalog`):
+    /// roles/runtimes/accounts/activeAccount/crews/
+    /// projects/recentFolders. Own daemon has no
+    /// roles/accounts/crews/projects, so those are empty;
+    /// runtimes are the registered presets (pi, cmd, plus
+    /// any custom preset), name = runtime for chats (the
+    /// `startChat.runtime` value) and preset name for
+    /// shells, deduped by name. `available` is the
+    /// caller's program-resolution probe (the registry is
+    /// platform-free); `enabled` is always true -- the
+    /// own daemon has no host-side enable setting yet
+    /// (GUI agent toggles are client-local QSettings and
+    /// do not reach the daemon), so claiming a disabled
+    /// state here would be invented.
+    pub fn catalog(&self, available: impl Fn(&Preset) -> bool) -> Value {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut runtimes = Vec::new();
+        for preset in self.presets.values() {
+            let name = match preset.kind {
+                SessionKind::Chat => preset.runtime.clone(),
+                SessionKind::Shell => preset.name.clone(),
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            runtimes.push(json!({
+                "name": name,
+                "label": preset.title,
+                "available": available(preset),
+                "enabled": true,
+                "nativeFork": false,
+                "defaultModel": Value::Null,
+                "defaultEffort": Value::Null,
+                "models": [],
+                "efforts": [],
+                "speeds": [],
+            }));
+        }
+        json!({
+            "roles": [],
+            "runtimes": runtimes,
+            "accounts": [],
+            "activeAccount": "",
+            "crews": [],
+            "projects": [],
+            "recentFolders": [],
+        })
+    }
+
     /// Attach snapshot: ring replay as `format:"vt"`, which
     /// the terminal widget already consumes via
     /// reset+feed. Controller is always `you` -- an own
@@ -1874,6 +1924,38 @@ mod tests {
         assert!(reg
             .register_preset(Preset::custom_terminal("x", " ", ""))
             .is_err());
+    }
+
+    #[test]
+    fn catalog_official_shape_presets_and_dedupe() {
+        let mut reg = Registry::default();
+        reg.register_preset(Preset::custom_terminal(
+            "init", "cmd", "/k init.bat",
+        ))
+        .unwrap();
+        // A second chat preset on the pi runtime dedupes
+        // by runtime name (startChat addresses runtimes).
+        let mut pi2 = Preset::pi();
+        pi2.name = "pi-work".into();
+        pi2.title = "pi work".into();
+        reg.register_preset(pi2).unwrap();
+        let catalog = reg.catalog(|preset| preset.name != "pi");
+        assert_eq!(catalog["roles"], json!([]));
+        assert_eq!(catalog["activeAccount"], json!(""));
+        let runtimes = catalog["runtimes"].as_array().unwrap();
+        let names: Vec<&str> = runtimes
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["cmd", "init", "pi"]);
+        let pi = &runtimes[2];
+        assert_eq!(pi["label"], json!("pi"));
+        assert_eq!(pi["available"], json!(false));
+        assert_eq!(pi["enabled"], json!(true));
+        assert_eq!(pi["nativeFork"], json!(false));
+        assert_eq!(pi["defaultModel"], Value::Null);
+        assert_eq!(pi["models"], json!([]));
+        assert_eq!(runtimes[1]["available"], json!(true));
     }
 
     #[test]

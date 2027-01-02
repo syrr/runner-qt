@@ -28,17 +28,19 @@
    2027-01-02 静态核对，未真机验证）：
    - own host 的 companion features 是诚实子集：overview/attach/
      input/viewport/takeControl/detach/ping/startChat/startShell/
-     stop/markViewed/resume/restart/close/rename/archive。
-     无 catalog/feed/mission/crew/role/project/fork/usage/folders，
+     stop/markViewed/resume/restart/close/rename/archive/catalog
+     （catalog 只回 pi/cmd/自定义 preset 的 runtimes，
+     roles/accounts/crews/projects 为空）。
+     无 feed/mission/crew/role/project/fork/usage/folders，
      请求回 `unknownRequest`；overview 里 missions/projects 为空
      是预期降级。
    - own host 无 linger/`terminalResume`：断线重连 attach 永远回
      完整 snapshot；snapshot 是 VT ring 回放，alt-screen 会话
      （pi TUI）远程画面可能错位，记录现象即可（05 §3.2 待定项）。
-   - own host 侧 link 配对当前被拒绝（`StoreTrust::pairing_admission`
-     对 `PairMode::Link` 回 `badHandshake`）：新设备只能先经 relay
-     PIN 配对，之后才能直连 IK 复连。Runner15 扫码/link 配对 own
-     host 预期失败，记为已知缺口，不要反复重试。
+   - own host 侧 link 配对已接线（Settings → 账户 → 设备配对
+     链接生成 `runner://pair?…`，窗口 300 s/单次/错 5 次烧毁，
+     直连与 relay 均可）；未真机验证，Runner15/link 配对失败时
+     记录 reject reason 与路由，不要反复重试烧窗口。
    - PIN 配对仅 relay（02 §6.2）；直连收到 PIN opener 回
      `badHandshake` 且不计失败次数。PIN 连错 5 次锁定
      （`pinLocked`，需 host 本地解锁）——**不要为了测锁定连错 5 次**，
@@ -147,7 +149,7 @@ overview 耗时（report.txt timings），relay 与 direct 对照。
 | pair-or-connect | paired 事件（PIN）或 welcome（IK） | wrongPin/noPin/pinLocked/unknownDevice/needsPin，见 §8 |
 | welcome-route | route == ExpectRoute，features 与 host 类型相符 | 路由隔离错误；own host features 应为 §0 子集 |
 | overview | sessions/tabs 计数合理，missions/projects 空为 own host 预期 | overview 超时看 channel 是否真连上 |
-| catalog | 官方 host 回 runtimes；own host SKIP（不广告） | HP 上 catalog 慢/超时单独记秒数（§7） |
+| catalog | 官方/own host 均回 runtimes（own 为 pi/cmd/preset） | HP 上 catalog 慢/超时单独记秒数（§7） |
 | createShell/attach | result 给 session，snapshot 到达 | host 默认 shell 形态、spawn error |
 | input-output | 算术和出现在 output（cmd/pwsh/POSIX 三种拼法试一） | attach 门控、输入编码 host␟session、shell 种类 |
 | latency | 样本中位 ms，n 与 min/max 记录 | 与另一路由对照，不设绝对门槛 |

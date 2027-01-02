@@ -212,4 +212,20 @@ inline EnrollmentButtons enrollmentButtons(
     // signingOut / unknown: refresh only.
     return b;
 }
+
+// Link pairing window (Settings -> 账户 -> 设备配对链接):
+// state arrives as `pairingLink` events (open/closed/
+// error) from the own daemon. The link itself only
+// rides the open reply; status never re-emits it.
+inline std::string pairingLinkStatusText(
+        const std::string &state, bool hasLink) {
+    if (state == "open")
+        return hasLink
+            ? "配对窗口已打开（5 分钟内有效，只能用一次）"
+            : "配对窗口已打开，但链接未保留；重新生成可换新链接";
+    if (state == "error") return "配对链接生成失败";
+    if (state == "closed" || state.empty())
+        return "配对窗口未打开";
+    return "未知状态（" + state + "）";
+}
 } // namespace settings_logic

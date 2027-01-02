@@ -317,7 +317,7 @@ pub(crate) fn route_command(backend: state::Backend,
     }
     // Enrollment always goes to the own daemon (it owns
     // the identity store), whatever the backend settings.
-    if daemon_runtime::is_enrollment_cmd(
+    if daemon_runtime::is_local_admin_cmd(
         cmd["cmd"].as_str().unwrap_or(""))
     {
         return Route::Own;
@@ -637,7 +637,7 @@ pub extern "C" fn rq_command(json_ptr: *const c_char) {
             send_enrollment(json!({"cmd": "enrollmentStart",
                                    "host": ""}));
         }
-        name if daemon_runtime::is_enrollment_cmd(name) => {
+        name if daemon_runtime::is_local_admin_cmd(name) => {
             send_enrollment(cmd.clone());
         }
         "setDelegateEnabled" | "setDirectEnabled"

@@ -151,7 +151,7 @@ pub enum DownAction {
 }
 
 pub fn down_action(cmd: &Value) -> DownAction {
-    if crate::daemon_runtime::is_enrollment_cmd(
+    if crate::daemon_runtime::is_local_admin_cmd(
         cmd["cmd"].as_str().unwrap_or(""))
     {
         return DownAction::QueueAttach;
@@ -176,7 +176,7 @@ fn host_active(host: &str, local: bool, remote: bool) -> bool {
     if host == "local" || host.is_empty() { local } else { remote }
 }
 fn cmd_active(cmd: &Value, active: Active) -> bool {
-    if crate::daemon_runtime::is_enrollment_cmd(
+    if crate::daemon_runtime::is_local_admin_cmd(
         cmd["cmd"].as_str().unwrap_or(""))
     {
         return active.2;
@@ -188,7 +188,8 @@ fn event_active(event: &Value, active: Active) -> bool {
     // the enrollment gate, not the 本机 host gate: the
     // account page must update while 本机 is official.
     if event["event"].as_str() == Some("enrollment")
-        || crate::daemon_runtime::is_enrollment_cmd(
+        || event["event"].as_str() == Some("pairingLink")
+        || crate::daemon_runtime::is_local_admin_cmd(
             event["tag"].as_str().unwrap_or(""))
     {
         return active.2;

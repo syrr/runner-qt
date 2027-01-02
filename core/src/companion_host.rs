@@ -33,8 +33,10 @@
 //! no async runtime.
 //!
 //! Honest subset / known gaps (do not advertise past this):
-//! * No mission/crew/role/project/feed/catalog/usage/folders
+//! * No mission/crew/role/project/feed/usage/folders
 //!   handlers; those request types answer `unknownRequest`.
+//!   `catalog` is served (registry presets as runtimes;
+//!   roles/accounts/crews/projects empty).
 //!   `fork` likewise (the registry has no fork semantics).
 //! * No linger/`terminalResume`: an attach `resume` field is
 //!   ignored and always answered with a full snapshot and
@@ -246,8 +248,8 @@ pub fn advertised_features() -> Vec<Feature> {
     use Feature::*;
     vec![
         Overview, Attach, Input, Viewport, TakeControl, Detach, Ping,
-        StartChat, StartShell, Stop, MarkViewed, Resume, Restart, Close,
-        Rename, Archive,
+        Catalog, StartChat, StartShell, Stop, MarkViewed, Resume, Restart,
+        Close, Rename, Archive,
     ]
 }
 
@@ -321,6 +323,16 @@ pub trait HostChannel: Send {
     /// Companion overview object (registry `overview()`
     /// shape: projects/sessions/tabs/missions).
     fn overview(&mut self) -> Result<Value, BackendError>;
+    /// Companion `catalog` result (official Catalog
+    /// shape). Default refuses so a backend that cannot
+    /// answer honestly never advertises empty runtimes;
+    /// the runtime adapter overrides it.
+    fn catalog(&mut self) -> Result<Value, BackendError> {
+        Err(BackendError {
+            code: CompanionErrorCode::UnknownRequest,
+            message: "host does not support catalog".into(),
+        })
+    }
     /// Run one rq command and return the rq events
     /// correlated with it, in emission order. Unrelated
     /// pushes must be buffered for [`Self::poll_events`],
@@ -1614,6 +1626,10 @@ impl Session<'_> {
             }
             "overview" => match self.backend.overview() {
                 Ok(overview) => self.reply_result(id, overview),
+                Err(error) => self.reply_error(id, &error),
+            },
+            "catalog" => match self.backend.catalog() {
+                Ok(catalog) => self.reply_result(id, catalog),
                 Err(error) => self.reply_error(id, &error),
             },
             "attach" => self.handle_attach(id, req),
@@ -2925,6 +2941,14 @@ mod tests {
         fn overview(&mut self) -> Result<Value, BackendError> {
             Ok(self.state.lock().unwrap().registry.overview())
         }
+        fn catalog(&mut self) -> Result<Value, BackendError> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .registry
+                .catalog(|preset| preset.name != "pi"))
+        }
         fn command(&mut self, cmd: &Value) -> Result<Vec<Value>, BackendError> {
             let mut state = self.state.lock().unwrap();
             state
@@ -3187,8 +3211,34 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert!(features.contains(&"attach"));
+        assert!(features.contains(&"catalog"));
         assert!(!features.contains(&"terminalResume"));
         assert!(!features.contains(&"feed"));
+
+        // Catalog: official shape, pi/cmd runtimes with
+        // the fake availability probe (pi unavailable).
+        let (id, _) = client.request(json!({"type": "catalog"}));
+        let result = client.recv_until("result", Some(id));
+        let catalog = &result["result"];
+        assert_eq!(catalog["roles"], json!([]));
+        assert_eq!(catalog["accounts"], json!([]));
+        assert_eq!(catalog["activeAccount"], json!(""));
+        assert_eq!(catalog["crews"], json!([]));
+        assert_eq!(catalog["projects"], json!([]));
+        assert_eq!(catalog["recentFolders"], json!([]));
+        let runtimes = catalog["runtimes"].as_array().unwrap();
+        let by_name = |name: &str| {
+            runtimes
+                .iter()
+                .find(|r| r["name"] == json!(name))
+                .unwrap_or_else(|| panic!("runtime {name} in catalog"))
+        };
+        assert_eq!(by_name("pi")["available"], json!(false));
+        assert_eq!(by_name("pi")["enabled"], json!(true));
+        assert_eq!(by_name("pi")["nativeFork"], json!(false));
+        assert_eq!(by_name("pi")["models"], json!([]));
+        assert_eq!(by_name("cmd")["available"], json!(true));
+        assert_eq!(by_name("cmd")["enabled"], json!(true));
 
         let (id, _) = client.request(json!({"type": "overview"}));
         let result = client.recv_until("result", Some(id));

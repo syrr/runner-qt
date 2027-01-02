@@ -220,6 +220,15 @@ int main() {
         b = enrollmentButtons("error", false, false);
         CHECK(b.start && b.refresh);
     }
+    // Link pairing window shaping.
+    CHECK(pairingLinkStatusText("closed", false)
+              .find("未打开") != std::string::npos);
+    CHECK(pairingLinkStatusText("open", true)
+              .find("只能用一次") != std::string::npos);
+    CHECK(pairingLinkStatusText("open", false)
+              .find("重新生成") != std::string::npos);
+    CHECK(pairingLinkStatusText("error", false)
+              .find("失败") != std::string::npos);
     if (failures == 0)
         std::printf("settings_logic_test: all checks passed\n");
     return failures == 0 ? 0 : 1;

@@ -383,6 +383,16 @@ void MainWindow::onEvent(const QJsonObject &ev) {
                 showError("自有身份注册失败：" +
                           ev["error"].toString());
         }
+    } else if (type == "pairingLink") {
+        // Keep a previously shown link across status
+        // events (status never re-emits the secret);
+        // closed/error clears it.
+        QString state = ev["state"].toString();
+        if (state == "open" && !ev.contains("link")
+            && pairingLink_.contains("link"))
+            ev["link"] = pairingLink_["link"];
+        pairingLink_ = ev;
+        if (refreshPairingLinkUi_) refreshPairingLinkUi_();
     } else if (type == "nodes") {
         localEnabled_ = ev["localEnabled"].toBool(true);
         accountUser_ = ev["username"].toString();

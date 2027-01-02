@@ -523,6 +523,20 @@ pub fn is_enrollment_cmd(name: &str) -> bool {
     )
 }
 
+/// Local-admin commands served by own_host (identity
+/// store owner): enrollment plus link-pairing window
+/// management. Pipe (GUI) clients only; companion-host
+/// external peers are refused in dispatch, and the GUI
+/// core routes these to the own daemon whatever the
+/// backend settings (lib.rs / own_client.rs gate).
+pub fn is_local_admin_cmd(name: &str) -> bool {
+    is_enrollment_cmd(name)
+        || matches!(
+            name,
+            "pairingLinkOpen" | "pairingLinkClose" | "pairingLinkStatus"
+        )
+}
+
 struct ClientHandle {
     name: String,
     tx: SyncSender<Arc<Vec<u8>>>,
@@ -765,6 +779,31 @@ impl Runtime {
     pub fn remove_external_client(&self, id: ClientId) { self.remove_client(id); }
     pub fn overview_value(&self) -> Value {
         self.inner.lock().unwrap().registry.overview()
+    }
+
+    /// Companion `catalog` result for this host (own_host
+    /// RuntimeChannel). Availability probing touches the
+    /// filesystem/PATH, so preset launch specs are cloned
+    /// out and probed without holding the registry lock.
+    pub fn catalog_value(&self) -> Value {
+        let presets: Vec<Preset> = {
+            let inner = self.inner.lock().unwrap();
+            inner.registry.presets().cloned().collect()
+        };
+        let available: std::collections::HashMap<String, bool> = presets
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    crate::daemon_platform::program_available(&p.launch),
+                )
+            })
+            .collect();
+        self.inner
+            .lock()
+            .unwrap()
+            .registry
+            .catalog(|p| available.get(&p.name).copied().unwrap_or(false))
     }
 
     // ---- remote backend (P2 companion client) ----
@@ -1147,10 +1186,10 @@ impl Runtime {
         // the identity store. Async state arrives as
         // broadcast `enrollment` events; only a
         // synchronous refusal errors here.
-        if is_enrollment_cmd(&name) {
+        if is_local_admin_cmd(&name) {
             if external_origin {
                 self.send_error_host(origin, "", &name, "forbidden",
-                                     "远程配对设备不能管理本机注册");
+                                     "远程配对设备不能管理本机注册/配对");
                 return false;
             }
             match self.enrollment_controller() {
@@ -2751,12 +2790,14 @@ mod tests {
         }
         for name in ["enrollmentStatus", "enrollmentStart",
                      "enrollmentCancel", "enrollmentConfirm",
-                     "enrollmentPause", "enrollmentSignOut"] {
-            assert!(is_enrollment_cmd(name));
+                     "enrollmentPause", "enrollmentSignOut",
+                     "pairingLinkOpen", "pairingLinkClose",
+                     "pairingLinkStatus"] {
+            assert!(is_local_admin_cmd(name));
             runtime.handle_command(
                 Some(gui), &json!({"cmd": name, "host": ""}));
         }
-        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert_eq!(calls.lock().unwrap().len(), 9);
         assert!(drain(&rx_gui).is_empty());
         // A paired peer can never enroll/sign out this
         // machine, even with a controller installed.
@@ -2764,10 +2805,15 @@ mod tests {
             Some(peer),
             &json!({"cmd": "enrollmentSignOut", "host": ""}),
         );
+        runtime.handle_command(
+            Some(peer),
+            &json!({"cmd": "pairingLinkOpen", "host": ""}),
+        );
         let events = drain(&rx_peer);
-        assert_eq!(event_names(&events), ["error"]);
+        assert_eq!(event_names(&events), ["error", "error"]);
         assert_eq!(events[0]["code"], "forbidden");
-        assert_eq!(calls.lock().unwrap().len(), 6);
+        assert_eq!(events[1]["code"], "forbidden");
+        assert_eq!(calls.lock().unwrap().len(), 9);
         assert!(!is_enrollment_cmd("enroll"));
         assert!(!is_enrollment_cmd("createChat"));
     }

@@ -49,6 +49,7 @@ fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as
 struct RuntimeChannel { runtime: Arc<Runtime>, id: u64, rx: Receiver<Arc<Vec<u8>>> }
 impl HostChannel for RuntimeChannel {
     fn overview(&mut self) -> Result<Value, BackendError> { Ok(self.runtime.overview_value()) }
+    fn catalog(&mut self) -> Result<Value, BackendError> { Ok(self.runtime.catalog_value()) }
     fn command(&mut self, cmd: &Value) -> Result<Vec<Value>, BackendError> {
         self.runtime.clone().handle_command(Some(self.id), cmd);
         Ok(self.poll_events())
@@ -80,26 +81,116 @@ impl HostBackend for RuntimeBackend {
     }
 }
 
-pub struct StoreTrust { store: Arc<Mutex<IdentityStore>> }
+/// Link-pairing window (02 §6.2): one-time secret, 300 s
+/// TTL, single use, 5 wrong-secret attempts burn it
+/// without touching PIN state. In-memory only, like
+/// upstream's PairingWindow: a daemon restart closes the
+/// window and the secret is never persisted. The GUI
+/// opens it via `pairingLinkOpen` (Settings -> 账户）;
+/// the secret string is the base64url form carried in
+/// the `runner://pair?…&k=` link, exactly the CPace PRS
+/// the client derives from the link.
+#[derive(Default)]
+pub struct LinkWindow {
+    secret: Option<zeroize::Zeroizing<String>>,
+    expires_at_secs: u64,
+    failures: u32,
+    generation: u64,
+    routes: Vec<String>,
+}
+
+impl LinkWindow {
+    /// Open (or replace) the window; returns expiry.
+    fn open(&mut self, secret: String, routes: Vec<String>, now: u64) -> u64 {
+        self.secret = Some(zeroize::Zeroizing::new(secret));
+        self.expires_at_secs = now + PAIRING_WINDOW_TTL_SECS;
+        self.failures = 0;
+        self.generation += 1;
+        self.routes = routes;
+        self.expires_at_secs
+    }
+    fn close(&mut self) {
+        if self.secret.take().is_some() {
+            self.generation += 1;
+        }
+        self.routes.clear();
+        self.failures = 0;
+    }
+    fn is_open(&mut self, now: u64) -> bool {
+        if self.secret.is_some() && now >= self.expires_at_secs {
+            self.close();
+        }
+        self.secret.is_some()
+    }
+    fn admission(&mut self, now: u64) -> Result<PairingAdmission, RejectReason> {
+        if !self.is_open(now) {
+            return Err(RejectReason::BadHandshake);
+        }
+        Ok(PairingAdmission {
+            secret: zeroize::Zeroizing::new(
+                self.secret.as_ref().unwrap().to_string(),
+            ),
+            generation: self.generation,
+        })
+    }
+    fn note_failure(&mut self) {
+        self.failures += 1;
+        if self.failures >= PAIRING_WINDOW_MAX_FAILURES {
+            self.close();
+        }
+    }
+    fn note_success(&mut self) {
+        self.close(); // single use
+    }
+}
+
+pub struct StoreTrust {
+    store: Arc<Mutex<IdentityStore>>,
+    link: Arc<Mutex<LinkWindow>>,
+}
 impl TrustStore for StoreTrust {
     fn is_trusted(&self, public: &PublicKey32) -> bool { self.store.lock().unwrap().is_trusted_public_key(public) }
-    fn pairing_admission(&self, mode: PairMode, route: RouteKind, _now: u64) -> Result<PairingAdmission, RejectReason> {
-        if mode == PairMode::Link { return Err(RejectReason::BadHandshake); }
+    fn pairing_admission(&self, mode: PairMode, route: RouteKind, now: u64) -> Result<PairingAdmission, RejectReason> {
+        if mode == PairMode::Link {
+            // Link pairing works on any route while the
+            // window is open (02 §6.2).
+            return self.link.lock().unwrap().admission(now);
+        }
         if route != RouteKind::Relay { return Err(RejectReason::BadHandshake); }
         let s = self.store.lock().unwrap();
+        if s.pin_guard().pin_locked { return Err(RejectReason::PinLocked); }
         match s.pin() {
             Some(pin) => Ok(PairingAdmission { secret: zeroize::Zeroizing::new(pin.to_string()), generation: 0 }),
             None => Err(RejectReason::NoPin),
+        }
+    }
+    fn pairing_generation(&self, mode: PairMode) -> u64 {
+        match mode {
+            PairMode::Link => self.link.lock().unwrap().generation,
+            PairMode::Pin => 0,
         }
     }
     fn record_pairing(&self, public: &PublicKey32, name: &str) -> Result<(), String> {
         self.store.lock().unwrap().trust_paired_device(*public, name, ClientKind::Unknown, now_secs())
             .map(|_| ()).map_err(|e| e.to_string())
     }
-    fn note_pair_failure(&self, _mode: PairMode) -> RejectReason {
-        self.store.lock().unwrap().record_pin_failure().unwrap_or(RejectReason::WrongPin)
+    fn note_pair_failure(&self, mode: PairMode) -> RejectReason {
+        match mode {
+            // Link failures burn the window only; PIN
+            // state is untouched (02 §6.2).
+            PairMode::Link => {
+                self.link.lock().unwrap().note_failure();
+                RejectReason::WrongPin
+            }
+            PairMode::Pin => self.store.lock().unwrap().record_pin_failure().unwrap_or(RejectReason::WrongPin),
+        }
     }
-    fn note_pair_success(&self, _mode: PairMode) { let _ = self.store.lock().unwrap().record_pin_success(); }
+    fn note_pair_success(&self, mode: PairMode) {
+        match mode {
+            PairMode::Link => self.link.lock().unwrap().note_success(),
+            PairMode::Pin => { let _ = self.store.lock().unwrap().record_pin_success(); }
+        }
+    }
     fn note_seen(&self, public: &PublicKey32, _k: ClientKind, _b: &str) {
         if let Some(d) = self.store.lock().unwrap().paired_device_by_public_key(public) {
             let fp = d.fingerprint.clone();
@@ -260,6 +351,8 @@ struct Shared {
     /// reconnecting). Cleared on confirm/resume/start.
     relay_stop: Arc<AtomicBool>,
     enroll: Mutex<EnrollState>,
+    /// Link-pairing window shared with StoreTrust.
+    link: Arc<Mutex<LinkWindow>>,
 }
 
 #[derive(Default)]
@@ -303,6 +396,7 @@ impl Shared {
         let stop = self.stop.clone();
         let direct = self.direct.clone();
         let relay_stop = self.relay_stop.clone();
+        let link = self.link.clone();
         let shared = self.clone();
         std::thread::spawn(move || {
             // First relay welcome marks the enrollment
@@ -315,7 +409,7 @@ impl Shared {
                     shared.runtime.refresh_remote_directory();
                 });
             if let Err(e) = run_host(
-                runtime, stop, relay_stop, direct, store,
+                runtime, stop, relay_stop, direct, store, link,
                 on_activated)
             {
                 eprintln!("[runner-qt companion] {e}");
@@ -432,8 +526,124 @@ impl Shared {
                 self.sign_out_enrollment();
                 Ok(())
             }
+            "pairingLinkOpen" => {
+                self.open_pairing_link();
+                Ok(())
+            }
+            "pairingLinkClose" => {
+                self.link.lock().unwrap().close();
+                self.broadcast_pairing_link_status();
+                Ok(())
+            }
+            "pairingLinkStatus" => {
+                self.broadcast_pairing_link_status();
+                Ok(())
+            }
             other => Err(format!("未知注册命令：{other}")),
         }
+    }
+
+    /// `pairingLink` event broadcast (pipe GUI clients
+    /// only -- broadcast_event excludes external peers, so
+    /// a paired device never sees the link secret). The
+    /// link itself is included only in the open reply;
+    /// status reports state/expiry/routes without it, so
+    /// a lost link means regenerate, not re-read.
+    fn broadcast_pairing_link(&self, event: Value) {
+        self.runtime.broadcast_event(event);
+    }
+
+    fn broadcast_pairing_link_status(&self) {
+        let now = now_secs();
+        let mut link = self.link.lock().unwrap();
+        let event = if link.is_open(now) {
+            json!({"event": "pairingLink", "host": "",
+                   "state": "open",
+                   "expiresAtSecs": link.expires_at_secs,
+                   "routes": link.routes})
+        } else {
+            json!({"event": "pairingLink", "host": "",
+                   "state": "closed", "routes": []})
+        };
+        drop(link);
+        self.broadcast_pairing_link(event);
+    }
+
+    fn open_pairing_link(&self) {
+        let error = |message: String| {
+            self.broadcast_pairing_link(json!({
+                "event": "pairingLink", "host": "",
+                "state": "error", "routes": [],
+                "error": message}));
+        };
+        if !self.inner.lock().unwrap().host_started {
+            error("companion host 未启用：先在设置 → 账户启用「自有 companion host」并重启自有 daemon，再生成配对链接".into());
+            return;
+        }
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(e) => return error(format!("读取自有身份失败：{}", redact(&e))),
+        };
+        let (fingerprint, enrollment) = {
+            let mut store = store.lock().unwrap();
+            match store.load_or_create_host_identity(now_secs()) {
+                Ok(view) => (view.fingerprint, store.enrollment()),
+                Err(e) => {
+                    return error(format!("生成本机身份失败：{e}"));
+                }
+            }
+        };
+        let mut secret_bytes = [0u8; 16];
+        if getrandom::fill(&mut secret_bytes).is_err() {
+            return error("生成配对 secret 失败（随机数不可用）".into());
+        }
+        // Routes the link can honestly advertise: a
+        // concrete direct listen address (0.0.0.0 is a
+        // bind wildcard, not a dial target) and/or the
+        // enrolled relay host id.
+        let mut routes: Vec<String> = Vec::new();
+        let (lan, port) = match self
+            .direct
+            .as_deref()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+        {
+            Some(sa) if !sa.ip().is_unspecified() => {
+                routes.push("lan".into());
+                (Some(sa.ip().to_string()), Some(sa.port()))
+            }
+            _ => (None, None),
+        };
+        let (relay_host_id, origin) = match &enrollment {
+            Some(enr) => match enr.host_id.parse::<u64>() {
+                Ok(id) => {
+                    routes.push("relay".into());
+                    (Some(id), Some(enr.origin.clone()))
+                }
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        let secret = b64url_encode(&secret_bytes);
+        let expires = self
+            .link
+            .lock()
+            .unwrap()
+            .open(secret, routes.clone(), now_secs());
+        let uri = build_pairing_link(&PairingLink {
+            fingerprint: fingerprint.clone(),
+            secret: secret_bytes.to_vec(),
+            name: Some(host_info().hostname),
+            lan,
+            tailscale: None,
+            port,
+            relay_host_id,
+            origin,
+        });
+        self.broadcast_pairing_link(json!({
+            "event": "pairingLink", "host": "",
+            "state": "open", "link": uri,
+            "fingerprint": fingerprint.as_str(),
+            "expiresAtSecs": expires, "routes": routes}));
     }
 
     fn start_enrollment(self: &Arc<Self>, origin_raw: Option<&str>) {
@@ -1126,6 +1336,7 @@ pub fn maybe_start(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) {
         inner: Mutex::new(SharedInner::default()),
         relay_stop: Arc::new(AtomicBool::new(false)),
         enroll: Mutex::new(EnrollState::default()),
+        link: Arc::new(Mutex::new(LinkWindow::default())),
     });
     {
         let shared = shared.clone();
@@ -1159,6 +1370,7 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
             relay_stop: Arc<AtomicBool>,
             direct: Option<String>,
             store: Arc<Mutex<IdentityStore>>,
+            link: Arc<Mutex<LinkWindow>>,
             on_activated: Arc<dyn Fn() + Send + Sync>)
     -> Result<(), String> {
     let private = {
@@ -1183,7 +1395,7 @@ fn run_host(runtime: Arc<Runtime>, stop: Arc<AtomicBool>,
         config.lan_endpoint = Some(Endpoint { address: sa.ip().to_string(), port: sa.port() });
     }
     let driver = HostDriver::new(config, Arc::new(RuntimeBackend { runtime }),
-        Arc::new(StoreTrust { store: store.clone() }), stop.clone());
+        Arc::new(StoreTrust { store: store.clone(), link }), stop.clone());
     if let Some(sa) = direct_addr {
         spawn_direct_listener(sa, driver.clone(), stop.clone()).map_err(|e| e.to_string())?;
         eprintln!("[runner-qt companion] direct {sa}");
@@ -1244,8 +1456,10 @@ mod tests {
     use super::{
         enrollment_awaiting_event, enrollment_confirming_event,
         enrollment_enrolled_event, enrollment_idle_event,
-        EnrollState, Shared, SharedInner,
+        EnrollState, LinkWindow, Shared, SharedInner, StoreTrust,
     };
+    use crate::companion_host::TrustStore;
+    use crate::hub::{PairMode, RejectReason, RouteKind};
     use crate::daemon_runtime::{DaemonConfig, Runtime};
     use crate::hub::{Account, ApprovedEnrollment, Origin};
     use crate::identity_store::EnrollmentView;
@@ -1270,6 +1484,7 @@ mod tests {
             inner: Mutex::new(SharedInner::default()),
             relay_stop: Arc::new(AtomicBool::new(false)),
             enroll: Mutex::new(EnrollState::default()),
+            link: Arc::new(Mutex::new(LinkWindow::default())),
         });
         (shared, dir)
     }
@@ -1319,6 +1534,7 @@ mod tests {
             inner: Mutex::new(SharedInner::default()),
             relay_stop: Arc::new(AtomicBool::new(false)),
             enroll: Mutex::new(EnrollState::default()),
+            link: Arc::new(Mutex::new(LinkWindow::default())),
         };
         // One store Arc shared by every caller (host +
         // client), opened lazily.
@@ -1727,6 +1943,80 @@ mod tests {
             shared.enrollment_status_event()["state"], "idle");
         let store = shared.store().unwrap();
         assert!(store.lock().unwrap().enrollment().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_window_single_use_expiry_and_burn() {
+        let mut window = LinkWindow::default();
+        // Closed window refuses admission.
+        assert_eq!(
+            window.admission(100).unwrap_err(),
+            RejectReason::BadHandshake
+        );
+        let expires = window.open("secret-a".into(), vec!["lan".into()], 100);
+        assert_eq!(expires, 100 + 300);
+        let admission = window.admission(399).unwrap();
+        assert_eq!(&*admission.secret, "secret-a");
+        // Expiry closes it.
+        assert_eq!(
+            window.admission(400).unwrap_err(),
+            RejectReason::BadHandshake
+        );
+        // Success consumes (single use).
+        window.open("secret-b".into(), vec![], 100);
+        window.note_success();
+        assert!(window.admission(101).is_err());
+        // Five failures burn; four do not.
+        window.open("secret-c".into(), vec![], 100);
+        for _ in 0..4 {
+            window.note_failure();
+        }
+        assert!(window.admission(101).is_ok());
+        window.note_failure();
+        assert!(window.admission(101).is_err());
+    }
+
+    #[test]
+    fn store_trust_link_admission_any_route_pin_untouched() {
+        let (shared, dir) = test_shared("link-trust");
+        let store = shared.store().unwrap();
+        let trust = StoreTrust {
+            store: store.clone(),
+            link: shared.link.clone(),
+        };
+        // No window open: link refused on every route.
+        for route in [RouteKind::Lan, RouteKind::Relay] {
+            assert_eq!(
+                trust
+                    .pairing_admission(PairMode::Link, route, 100)
+                    .unwrap_err(),
+                RejectReason::BadHandshake
+            );
+        }
+        shared
+            .link
+            .lock()
+            .unwrap()
+            .open("link-secret".into(), vec!["lan".into()], 100);
+        // Open window admits direct and relay alike.
+        for route in [RouteKind::Lan, RouteKind::Relay] {
+            let admission = trust
+                .pairing_admission(PairMode::Link, route, 101)
+                .unwrap();
+            assert_eq!(&*admission.secret, "link-secret");
+        }
+        // Link failure/success never touch PIN guard.
+        trust.note_pair_failure(PairMode::Link);
+        assert_eq!(store.lock().unwrap().pin_guard().failed_pins, 0);
+        trust.note_pair_success(PairMode::Link);
+        assert_eq!(store.lock().unwrap().pin_guard().failed_pins, 0);
+        // Consumed: next link attempt refused.
+        assert!(trust
+            .pairing_admission(PairMode::Link, RouteKind::Lan, 102)
+            .is_err());
+        drop(trust);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

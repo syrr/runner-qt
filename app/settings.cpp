@@ -899,10 +899,14 @@ void MainWindow::openSettings(int page) {
         // daemon only then, never at app startup.
         connect(navGroup, &QButtonGroup::idClicked, this,
                 [this](int id) {
-                    if (id == settings_logic::kAccountPage)
+                    if (id == settings_logic::kAccountPage) {
                         sendCommand(
                             {{"cmd", "enrollmentStatus"},
                              {"host", ""}});
+                        sendCommand(
+                            {{"cmd", "pairingLinkStatus"},
+                             {"host", ""}});
+                    }
                 });
         auto *note = new QLabel(
             "默认未注册，不会自动注册。点击「开始注册」后，"
@@ -914,6 +918,95 @@ void MainWindow::openSettings(int page) {
             "互不影响；relay 上线还需上方 companion host "
             "启用（默认关闭）。暂停 relay 只断开 relay "
             "上线，不注销、不影响直连与远程 client。",
+            directPage);
+        note->setWordWrap(true);
+        note->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(note);
+    }
+    // Link pairing (P1): one-time runner://pair link
+    // for a new device (Runner15 / another runner-qt).
+    // The daemon owns the window (300 s, single use);
+    // this section only renders `pairingLink` events
+    // and sends pairingLink* commands. Requires the
+    // companion host above to be running.
+    {
+        auto *heading = sectionHeading("设备配对链接", directPage);
+        heading->setContentsMargins(0, 14, 0, 2);
+        dLayout->addWidget(heading);
+        auto *status = new QLabel("配对窗口未打开", directPage);
+        status->setWordWrap(true);
+        dLayout->addWidget(status);
+        auto *linkLabel = new QLabel(directPage);
+        linkLabel->setWordWrap(true);
+        linkLabel->setTextInteractionFlags(
+            Qt::TextSelectableByMouse);
+        linkLabel->setForegroundRole(QPalette::Mid);
+        dLayout->addWidget(linkLabel);
+        auto *row = new QHBoxLayout;
+        auto *openBtn =
+            new QPushButton("生成配对链接", directPage);
+        auto *copyBtn =
+            new QPushButton("复制链接", directPage);
+        auto *closeBtn =
+            new QPushButton("关闭窗口", directPage);
+        for (auto *btn : {openBtn, copyBtn, closeBtn})
+            row->addWidget(btn);
+        row->addStretch();
+        dLayout->addLayout(row);
+        connect(openBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "pairingLinkOpen"},
+                         {"host", ""}});
+        });
+        connect(copyBtn, &QPushButton::clicked, this, [this] {
+            QString link = pairingLink_["link"].toString();
+            if (!link.isEmpty())
+                QGuiApplication::clipboard()->setText(link);
+        });
+        connect(closeBtn, &QPushButton::clicked, this, [this] {
+            sendCommand({{"cmd", "pairingLinkClose"},
+                         {"host", ""}});
+        });
+        auto refreshUi = [this, status, linkLabel, copyBtn,
+                          closeBtn] {
+            QString state = pairingLink_["state"].toString();
+            QString link = pairingLink_["link"].toString();
+            QString text = QString::fromStdString(
+                settings_logic::pairingLinkStatusText(
+                    state.toStdString(), !link.isEmpty()));
+            QString error = pairingLink_["error"].toString();
+            if (!error.isEmpty()) text += "\n" + error;
+            QStringList routes;
+            for (const auto &r :
+                 pairingLink_["routes"].toArray())
+                routes.append(r.toString());
+            if (state == "open") {
+                qint64 expiresAt =
+                    pairingLink_["expiresAtSecs"].toVariant()
+                        .toLongLong();
+                if (expiresAt > 0)
+                    text += "\n过期：" +
+                        QDateTime::fromSecsSinceEpoch(expiresAt)
+                            .toString("yyyy-MM-dd HH:mm:ss");
+                text += routes.isEmpty()
+                    ? "\n链接未带直连/relay 地址：新设备需能"
+                      "从账号目录找到这台电脑"
+                    : "\n可用路由：" + routes.join("、");
+            }
+            status->setText(text);
+            linkLabel->setText(link);
+            linkLabel->setVisible(!link.isEmpty());
+            copyBtn->setEnabled(!link.isEmpty());
+            closeBtn->setEnabled(state == "open");
+        };
+        refreshPairingLinkUi_ = refreshUi;
+        refreshUi();
+        auto *note = new QLabel(
+            "在新设备上打开链接即可配对（直连或 relay 均可，"
+            "不依赖 PIN）。链接 5 分钟内有效、只能用一次，"
+            "连续输错 5 次窗口作废；重新生成会使旧链接失效。"
+            "链接含一次性 secret，不要发给不信任的人。"
+            "生成前需先启用上方 companion host 并重启自有 "
+            "daemon；relay 路由还需完成上方自有身份注册。",
             directPage);
         note->setWordWrap(true);
         note->setForegroundRole(QPalette::Mid);
@@ -1530,8 +1623,10 @@ void MainWindow::openSettings(int page) {
     int startPage = settings_logic::resolvePage(page);
     navGroup->button(startPage)->setChecked(true);
     pages->setCurrentIndex(startPage);
-    if (startPage == settings_logic::kAccountPage)
+    if (startPage == settings_logic::kAccountPage) {
         sendCommand({{"cmd", "enrollmentStatus"}, {"host", ""}});
+        sendCommand({{"cmd", "pairingLinkStatus"}, {"host", ""}});
+    }
     auto *outer = new QVBoxLayout;
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(body, 1);
@@ -1548,6 +1643,7 @@ void MainWindow::openSettings(int page) {
     directTableHosts_.clear();
     rebuildDirectTable_ = nullptr;
     refreshEnrollmentUi_ = nullptr;
+    refreshPairingLinkUi_ = nullptr;
     settingsUpdateStatus_ = nullptr;
     settingsCheckBtn_ = nullptr;
     settingsRestartBtn_ = nullptr;

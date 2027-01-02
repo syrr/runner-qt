@@ -1047,6 +1047,10 @@ private:
     // startup). Settings section refresh hook while open.
     QJsonObject enrollment_;
     std::function<void()> refreshEnrollmentUi_;
+    // Link-pairing window state (last `pairingLink`
+    // event; link text only from the open reply).
+    QJsonObject pairingLink_;
+    std::function<void()> refreshPairingLinkUi_;
     QMap<QString, bool> hostOnline_;
     QSet<QString> pairedIds_;
     // Host catalog runtimes the host offers (available &&
