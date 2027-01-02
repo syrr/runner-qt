@@ -125,7 +125,7 @@ fn run(runtime: Arc<Runtime>, stop: Arc<AtomicBool>) -> Result<(), String> {
         let Some(credential) = credential else { std::thread::sleep(Duration::from_secs(5)); continue; };
         let cfg = TransportConfig::default();
         match connect_relay_host(&cfg, &enr.origin, &enr.relay_url, &credential, Duration::from_secs(15)) {
-            Ok(ws) => {
+            Ok(mut ws) => { ws.set_write_timeout(Some(Duration::from_secs(10)));
                 attempt = 0;
                 let (tx, rx) = std::sync::mpsc::channel::<RelayWelcome>();
                 let store2 = store.clone();
