@@ -1483,8 +1483,9 @@ void MainWindow::presentNotifications(const QVector<PendingNotification> &all) {
                          win_toast::toastTag(tagKeys)))
             return;
     }
-    // No tray icon (boss ruling): WinRT is the only system
-    // notification path; fallback is an in-app toast.
+    // WinRT is the only system notification path (the
+    // daemon tray icon does not notify); fallback is
+    // an in-app toast.
     showToast(items.size() == 1
                   ? notifyLabel(items.first().kind) + "：" +
                         items.first().title

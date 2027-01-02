@@ -546,7 +546,9 @@ Working (pending device verification on Windows):
   重启更新); clicking it replaces the exe (old kept as
   runner-qt.exe.old-v<version> for manual rollback; any failure
   before the new exe runs renames it back) and restarts
-- Windows notifications (WinRT toast, no tray icon) on session transitions across
+- Own-daemon tray icon (status / open GUI / stop daemon); closing the
+  GUI leaves the daemon running
+- Windows notifications (WinRT toast) on session transitions across
   paired nodes: task complete (working/starting -> idle or new
   unread), needsYou, error. Fed by the existing overview/status
   events only (no extra hub requests); first sight is baseline (no

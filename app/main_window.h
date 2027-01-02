@@ -1212,11 +1212,12 @@ private:
     int pendingOpenSplitTargetTabId_ = 0;
     qint64 pendingOpenSplitExpiry_ = 0;
 
-    // ---- Windows notifications (WinRT toast, no tray icon) ----
+    // ---- Windows notifications (WinRT toast) ----
     // Fed only by overview/status events already received; zero
     // extra requests. WinRT toasts (Action Center, click opens
-    // the session); no tray icon (boss ruling), WinRT failure
-    // falls back to an in-app toast. Closing quits as before.
+    // the session); WinRT failure falls back to an in-app
+    // toast. Closing quits the GUI as before; the daemon
+    // (and its tray icon) stays running.
     void initNotifications();
 
     void openNotifiedSession(const QString &host, const QString &session);

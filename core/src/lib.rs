@@ -49,6 +49,7 @@ pub mod companion_client;
 #[allow(dead_code)]
 pub mod own_host;
 pub mod own_remote;
+pub mod tray;
 mod own_client;
 mod local;
 pub use local::term;

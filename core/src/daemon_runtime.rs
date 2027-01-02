@@ -1852,7 +1852,14 @@ pub fn serve(_runtime: &Arc<Runtime>) -> io::Result<()> {
 pub fn run_daemon_with(config: DaemonConfig) -> io::Result<()> {
     let runtime = Runtime::new(config)?;
     crate::own_host::maybe_start(runtime.clone(), runtime.stop_flag());
-    serve(&runtime)
+    // Tray icon lives in the daemon (boss 2027-01-02):
+    // status / 打开主界面 / 停止 daemon, surviving GUI
+    // close. Removed when serve returns (shutdown or
+    // bind failure), so a stopped daemon leaves no icon.
+    let tray = crate::tray::spawn(runtime.clone());
+    let result = serve(&runtime);
+    tray.stop();
+    result
 }
 
 /// [`run_daemon_with`] with the default configuration.
